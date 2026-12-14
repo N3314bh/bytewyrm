@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string-array name="app_night_mode_entries">
+        <item>Follow system</item>
+        <item>Day (Light)</item>
+        <item>Night (Dark)</item>
+    </string-array>
+    <string-array name="app_night_mode_values">
+        <item>system</item>
+        <item>light</item>
+        <item>dark</item>
+    </string-array>
+</resources>

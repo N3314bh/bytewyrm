@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="session_banner_bg">#3E3210</color>
+    <color name="session_banner_text">#FFE79A</color>
+    <color name="session_banner_action">#FF6B81</color>
+    <color name="toc_active_bg">#33D3002D</color>
+    <color name="toc_divider">#303030</color>
+</resources>

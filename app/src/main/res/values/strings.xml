@@ -1,0 +1,63 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Library Proxy Reader</string>
+    <string name="title_bookmarks">Bookmarks</string>
+    <string name="title_history">Reading History</string>
+    <string name="title_settings">Settings</string>
+
+    <string name="nav_home">Home</string>
+    <string name="nav_toc">TOC</string>
+    <string name="nav_search">Search</string>
+    <string name="nav_reader">Reader</string>
+    <string name="nav_more">More</string>
+
+    <string name="action_bookmark">Bookmark this page</string>
+    <string name="action_remove_bookmark">Remove bookmark</string>
+    <string name="action_bookmarks">Bookmarks</string>
+    <string name="action_history">History</string>
+    <string name="action_reauth">Re-login via library</string>
+    <string name="action_fullscreen">Fullscreen</string>
+    <string name="action_exit_fullscreen">Exit fullscreen</string>
+    <string name="action_reload">Reload</string>
+    <string name="action_open_external">Open in browser</string>
+    <string name="action_settings">Settings</string>
+    <string name="action_clear_history">Clear history</string>
+
+    <string name="reader_settings_title">Reader Appearance</string>
+    <string name="app_theme_title">App theme</string>
+    <string name="app_theme_system">System</string>
+    <string name="app_theme_day">Day</string>
+    <string name="app_theme_night">Night</string>
+    <string name="theme_site">Auto</string>
+    <string name="theme_light">Light</string>
+    <string name="theme_sepia">Sepia</string>
+    <string name="theme_dark">Dark</string>
+
+    <string name="font_default">Default</string>
+    <string name="font_serif">Serif</string>
+    <string name="font_sans">Sans</string>
+    <string name="font_mono">Mono</string>
+
+    <string name="label_font_size">Font size</string>
+    <string name="label_line_height">Line height</string>
+    <string name="label_margins">Side margins</string>
+    <string name="label_hide_clutter">Clean reader mode (hide web headers/banners)</string>
+    <string name="label_keep_screen_on">Keep screen on while reading</string>
+    <string name="label_restore_last_page">Resume last read page on launch</string>
+
+    <string name="empty_bookmarks">No bookmarks yet.\nTap the bookmark icon while reading to save your spot.</string>
+    <string name="empty_history">No reading history yet.</string>
+    <string name="bookmark_saved">Bookmark saved</string>
+    <string name="bookmark_removed">Bookmark removed</string>
+    <string name="setup_portal_title">Set up your library portal</string>
+    <string name="setup_portal_message">Enter your public library\'s O\'Reilly proxy URL (EZproxy, OpenAthens, Gale, or direct library link) to get started. Unofficial wrapper; not affiliated with O\'Reilly Media.</string>
+    <string name="reauth_toast">Opening library portal to refresh session…</string>
+    <string name="session_expired_banner">Session may have expired. Tap Re-login to refresh via your library portal.</string>
+    <string name="session_verify_failed_toast">Could not verify your library session. Please tap Re-login to sign in again.</string>
+    <string name="relogin_button">Re-login</string>
+    <string name="save">Save</string>
+    <string name="cancel">Cancel</string>
+    <string name="delete">Delete</string>
+    <string name="clear">Clear</string>
+    <string name="open">Open</string>
+</resources>

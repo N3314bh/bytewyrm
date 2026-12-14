@@ -1,0 +1,96 @@
+<?xml version="1.0" encoding="utf-8"?>
+<PreferenceScreen xmlns:app="http://schemas.android.com/apk/res-auto">
+
+    <PreferenceCategory app:title="Appearance">
+        <ListPreference
+            app:defaultValue="system"
+            app:entries="@array/app_night_mode_entries"
+            app:entryValues="@array/app_night_mode_values"
+            app:key="app_night_mode"
+            app:title="Day / Night mode"
+            app:useSimpleSummaryProvider="true" />
+    </PreferenceCategory>
+
+    <PreferenceCategory app:title="Library Portal">
+        <EditTextPreference
+            app:key="library_portal_url"
+            app:summary="Your library's EZproxy, OpenAthens, Gale, or direct O'Reilly login URL"
+            app:title="Library portal URL"
+            app:useSimpleSummaryProvider="true" />
+
+        <EditTextPreference
+            app:key="extra_allowed_domains"
+            app:summary="Optional comma-separated extra proxy or SSO domains"
+            app:title="Additional proxy domains"
+            app:useSimpleSummaryProvider="true" />
+
+        <SwitchPreferenceCompat
+            app:defaultValue="true"
+            app:key="restore_last_page"
+            app:summary="Reopen the last chapter you were reading when launching the app"
+            app:title="Resume last read page" />
+    </PreferenceCategory>
+
+    <PreferenceCategory app:title="Auto-Login (Encrypted On-Device)">
+        <SwitchPreferenceCompat
+            app:defaultValue="false"
+            app:key="auto_login_enabled"
+            app:summary="Automatically redirect and sign back into your library portal when logged out"
+            app:title="Enable seamless auto-login" />
+
+        <Preference
+            app:key="configure_credentials"
+            app:summary="Stored encrypted via Android Keystore (never leaves your device)"
+            app:title="Library card / login credentials" />
+
+        <Preference
+            app:key="clear_credentials"
+            app:summary="Remove saved library card/username and PIN/password"
+            app:title="Clear saved credentials" />
+
+        <EditTextPreference
+            app:key="auto_login_user_selector"
+            app:summary="Optional CSS selector override for username / library card field"
+            app:title="Custom username selector"
+            app:useSimpleSummaryProvider="true" />
+
+        <EditTextPreference
+            app:key="auto_login_pass_selector"
+            app:summary="Optional CSS selector override for PIN / password field"
+            app:title="Custom password selector"
+            app:useSimpleSummaryProvider="true" />
+
+        <EditTextPreference
+            app:key="auto_login_submit_selector"
+            app:summary="Optional CSS selector override for sign-in button"
+            app:title="Custom submit selector"
+            app:useSimpleSummaryProvider="true" />
+    </PreferenceCategory>
+
+    <PreferenceCategory app:title="Reader">
+        <SwitchPreferenceCompat
+            app:defaultValue="true"
+            app:key="hide_clutter"
+            app:summary="Hide cookie prompts, promo banners, and unnecessary footers"
+            app:title="Clean reader mode" />
+
+        <SwitchPreferenceCompat
+            app:defaultValue="true"
+            app:key="keep_screen_on"
+            app:summary="Prevent the screen from timing out while reading"
+            app:title="Keep screen on" />
+    </PreferenceCategory>
+
+    <PreferenceCategory app:title="Session &amp; Data">
+        <Preference
+            app:key="open_by_default"
+            app:summary="Configure Android to open O'Reilly links directly in this app"
+            app:title="Open O'Reilly links in this app" />
+
+        <Preference
+            app:key="clear_cookies"
+            app:summary="Sign out and clear cached web login cookies"
+            app:title="Clear login session" />
+    </PreferenceCategory>
+
+</PreferenceScreen>
