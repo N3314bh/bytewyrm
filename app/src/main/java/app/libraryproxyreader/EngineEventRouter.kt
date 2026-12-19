@@ -1,0 +1,383 @@
+package app.libraryproxyreader
+
+import android.content.Intent
+import android.graphics.Bitmap
+import android.view.View
+import android.webkit.CookieManager
+import android.webkit.WebChromeClient
+import android.webkit.WebResourceError
+import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import android.widget.Toast
+import androidx.appcompat.app.AppCompatActivity
+import app.libraryproxyreader.auth.AuthController
+import app.libraryproxyreader.data.ReaderDatabase
+import app.libraryproxyreader.data.ReaderPreferences
+import app.libraryproxyreader.databinding.ActivityMainBinding
+import app.libraryproxyreader.reader.HiddenLoadPurpose
+import app.libraryproxyreader.reader.ReaderSessionController
+import app.libraryproxyreader.ui.ReaderController
+import app.libraryproxyreader.ui.SearchController
+import app.libraryproxyreader.util.UrlUtils
+import app.libraryproxyreader.web.EnginePage
+import app.libraryproxyreader.web.EngineRequestFilter
+import app.libraryproxyreader.web.HiddenEngine
+import app.libraryproxyreader.web.ReaderBridge
+import app.libraryproxyreader.web.ReaderScriptInjector
+
+/**
+ * Wires the hidden engine WebView's callbacks (page lifecycle, progress, JS bridge) and routes
+ * each event to the controller that owns it. This is the only place that knows how auth,
+ * reader and search react to what the engine loads.
+ */
+class EngineEventRouter(
+    private val activity: AppCompatActivity,
+    private val binding: ActivityMainBinding,
+    private val prefs: ReaderPreferences,
+    private val db: ReaderDatabase,
+    private val state: AppState,
+    private val engine: HiddenEngine,
+    private val auth: AuthController,
+    private val reader: ReaderController,
+    private val search: SearchController,
+    private val navigator: AppNavigator
+) {
+    /** True while the engine works invisibly behind the native UI (anything but AUTH mode). */
+    private val isEngineHidden: Boolean get() = state.uiMode != UiMode.AUTH
+
+    fun attach() {
+        val webView = engine.webView
+        webView.addJavascriptInterface(createBridge(), "ReaderBridge")
+        webView.setOnScrollChangeListener { _, _, scrollY, _, _ ->
+            binding.swipeRefresh.isEnabled = scrollY <= 0
+        }
+        binding.swipeRefresh.setOnRefreshListener { engine.reload() }
+        webView.webChromeClient = EngineChromeClient()
+        webView.webViewClient = EngineClient()
+    }
+
+    // region JS bridge
+
+    private fun createBridge() = ReaderBridge(
+        onScrollProgressChanged = { url, percent -> onUi { onWebScrollProgress(url, percent) } },
+        onSessionMaybeExpired = { onUi { auth.onSessionMaybeExpired() } },
+        onActionFeedback = { message -> onUi { Toast.makeText(activity, message, Toast.LENGTH_SHORT).show() } },
+        onAutoLoginStatus = { status -> onUi { auth.onAutoLoginStatus(status) } },
+        onChapterExtracted = { json -> onUi { reader.onChapterExtracted(json) } },
+        onChapterPrefetched = { json -> onUi { reader.onChapterPrefetched(json) } },
+        onSearchResults = { json -> onUi { search.onResults(json) } },
+        onBookTocFetched = { json -> onUi { reader.onBookTocFetched(json) } },
+        onBookStartUrl = { url -> onUi { reader.onBookStartUrlResolved(url) } },
+        onBookTitleResolved = { bookKey, fullTitle ->
+            onUi {
+                if (bookKey.isNotBlank() && fullTitle.isNotBlank()) {
+                    db.updateBookTitleByKey(bookKey, fullTitle)
+                    navigator.refreshLibraryHomeIfShowing()
+                }
+            }
+        }
+    )
+
+    /** Scroll progress reported by the page itself; only meaningful while the WebView is visible. */
+    private fun onWebScrollProgress(url: String, percent: Int) {
+        if (isEngineHidden) return
+        if (url == state.currentUrl || state.currentUrl.isBlank()) {
+            state.currentScrollPercent = percent
+        }
+        if (percent > 0) {
+            binding.toolbar.subtitle = "$percent% read"
+            db.updateScrollProgress(url, percent)
+        }
+    }
+
+    private fun onUi(block: () -> Unit) = activity.runOnUiThread(block)
+
+    // endregion
+
+    // region Chrome client
+
+    private inner class EngineChromeClient : WebChromeClient() {
+        override fun onProgressChanged(view: WebView?, newProgress: Int) {
+            val showProgress = !isEngineHidden || engine.activePurpose == HiddenLoadPurpose.DISPLAY
+            if (showProgress) {
+                binding.progressBar.progress = newProgress
+                binding.progressBar.visibility = if (newProgress in 1..99) View.VISIBLE else View.GONE
+            }
+            if (newProgress >= 100) {
+                binding.swipeRefresh.isRefreshing = false
+            }
+        }
+
+        override fun onReceivedTitle(view: WebView?, title: String?) {
+            // Hidden preloads/fetches must never overwrite the visible reader's title or
+            // record another chapter's title in history.
+            if (isEngineHidden) return
+            val safeTitle = title?.trim().orEmpty()
+            if (safeTitle.isNotBlank() && !safeTitle.equals("Webpage not available", ignoreCase = true)) {
+                state.currentTitle = safeTitle
+                binding.toolbar.title = safeTitle
+                if (state.currentUrl.isNotBlank()) {
+                    db.recordHistory(state.currentUrl, state.currentTitle, state.currentScrollPercent)
+                }
+            }
+        }
+    }
+
+    // endregion
+
+    // region WebView client
+
+    private inner class EngineClient : WebViewClient() {
+
+        override fun shouldInterceptRequest(view: WebView?, request: WebResourceRequest?): WebResourceResponse? {
+            val uri = request?.url ?: return null
+            val host = uri.host?.lowercase().orEmpty()
+            val path = uri.path?.lowercase().orEmpty()
+            if (EngineRequestFilter.shouldBlock(host, path, skipHeavyAssets = isEngineHidden)) {
+                return EngineRequestFilter.emptyResponse()
+            }
+            return super.shouldInterceptRequest(view, request)
+        }
+
+        override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
+            val uri = request?.url ?: return false
+            val scheme = uri.scheme?.lowercase().orEmpty()
+            // Keep all http/https navigation inside the WebView so library proxy / SSO chains
+            // (EZproxy, OpenAthens, Shibboleth, Gale, ProQuest) work seamlessly.
+            if (scheme == "http" || scheme == "https") return false
+            return runCatching {
+                activity.startActivity(Intent(Intent.ACTION_VIEW, uri))
+                true
+            }.getOrDefault(true)
+        }
+
+        override fun onReceivedError(view: WebView?, request: WebResourceRequest?, error: WebResourceError?) {
+            super.onReceivedError(view, request, error)
+            if (request?.isForMainFrame != true) return
+            onUi {
+                binding.progressBar.visibility = View.GONE
+                binding.swipeRefresh.isRefreshing = false
+                val desc = error?.description?.toString().orEmpty()
+                Toast.makeText(activity, "Network error loading page: $desc", Toast.LENGTH_LONG).show()
+            }
+        }
+
+        override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
+            super.onPageStarted(view, url, favicon)
+            binding.sessionBanner.visibility = View.GONE
+            if (url.isNullOrBlank()) return
+            val isOreilly = UrlUtils.isOreillyHost(UrlUtils.hostOf(url))
+            if (isOreilly) {
+                view?.evaluateJavascript(ReaderScriptInjector.buildPassiveTocObserverScript(), null)
+            }
+            if (!isEngineHidden) {
+                // Any navigation or reload in AUTH mode supersedes a running capability check.
+                auth.cancelCapabilityCheck()
+                // Never allow O'Reilly's web interface to flash on screen.
+                binding.swipeRefresh.visibility = if (isOreilly) View.INVISIBLE else View.VISIBLE
+                state.currentUrl = url
+                prefs.lastUrl = url
+                navigator.updateBookmarkIcon()
+            }
+        }
+
+        override fun onPageCommitVisible(view: WebView?, url: String?) {
+            super.onPageCommitVisible(view, url)
+            if (url.isNullOrBlank()) return
+            val page = EnginePage.classify(url)
+            if (!page.isOreilly) return
+            if (!isEngineHidden) {
+                binding.swipeRefresh.visibility = View.INVISIBLE
+            }
+            view?.evaluateJavascript(ReaderScriptInjector.buildPassiveTocObserverScript(), null)
+            // Extract as early as possible; onPageFinished extracts again as a fallback.
+            val looksLikeChapter = url.contains("/library/view/", ignoreCase = true) &&
+                !page.isTempAccess &&
+                !ReaderSessionController.isBookOverviewUrl(url)
+            if (looksLikeChapter) {
+                view?.evaluateJavascript(ReaderScriptInjector.buildExtractChapterScript(), null)
+            }
+        }
+
+        override fun onPageFinished(view: WebView?, url: String?) {
+            super.onPageFinished(view, url)
+            binding.swipeRefresh.isRefreshing = false
+            CookieManager.getInstance().flush()
+            if (!url.isNullOrBlank()) {
+                handlePageFinished(view, url)
+            }
+        }
+    }
+
+    // endregion
+
+    // region Page-finished routing
+
+    private fun handlePageFinished(view: WebView?, url: String) {
+        val page = EnginePage.classify(url)
+        val savedProgress = recordPageVisit(view, page)
+
+        if (page.isLearningHost && !page.isLoginUrl && !page.isTempAccess &&
+            url.contains("/library/view/", ignoreCase = true)
+        ) {
+            auth.saveActiveOreillyOrigin(page.uri)
+        }
+
+        if (isEngineHidden) {
+            if (page.isOreilly && !page.isChapter) {
+                view?.evaluateJavascript(ReaderScriptInjector.buildSessionCheckScript(), null)
+            }
+            // While AUTH mode is active, the user is already inside the login flow: don't run
+            // session-expiry checks (which false-positive on login pages) or consume pending
+            // search/resume targets before verifySessionCapability() unlocks the session.
+            if (handlePendingSearch(page)) return
+            if (handlePendingResume(page)) return
+        } else {
+            if (page.isOreilly && !page.isLoginUrl) {
+                navigator.applyReaderStyles()
+            }
+            auth.maybeRunAutoLogin(view, url)
+        }
+
+        if (routeByPageType(view, page)) return
+
+        if (!isEngineHidden) {
+            if (savedProgress > 2 && state.lastRestoredUrl != url) {
+                state.lastRestoredUrl = url
+                view?.evaluateJavascript(ReaderScriptInjector.buildRestoreScrollScript(savedProgress), null)
+            }
+            reader.updateChapterNavVisibility(url)
+            navigator.updateBookmarkIcon()
+        }
+    }
+
+    /** Updates current page/title/history when the WebView is visible; returns saved scroll %. */
+    private fun recordPageVisit(view: WebView?, page: EnginePage): Int {
+        val url = page.url
+        if (!isEngineHidden) {
+            state.currentUrl = url
+            val pageTitle = view?.title?.trim().orEmpty().ifBlank { url }
+            state.currentTitle = pageTitle
+            binding.toolbar.title = pageTitle
+            prefs.lastUrl = url
+        }
+        val savedProgress = db.getScrollProgress(url)
+        if (!isEngineHidden) {
+            db.recordHistory(url, state.currentTitle, savedProgress)
+        }
+        return savedProgress
+    }
+
+    /** Runs (or abandons) a search that was waiting for the engine to reach O'Reilly. */
+    private fun handlePendingSearch(page: EnginePage): Boolean {
+        val request = search.pendingRequest ?: return false
+        return when {
+            page.isUsableOreilly -> {
+                search.pendingRequest = null
+                search.runOnEngine(request)
+                true
+            }
+            !page.isOreilly || page.isLoginUrl -> {
+                // The search was redirected to a library login — require sign-in.
+                search.pendingRequest = null
+                auth.isAuthenticated = false
+                binding.progressBar.visibility = View.GONE
+                auth.showAuthRequiredPrompt()
+                true
+            }
+            else -> false
+        }
+    }
+
+    /** Reopens the chapter that was interrupted by a sign-in, once O'Reilly is reachable. */
+    private fun handlePendingResume(page: EnginePage): Boolean {
+        val resume = auth.pendingResumeUrl
+        if (resume.isNullOrBlank() || !page.isUsableOreilly) return false
+        auth.pendingResumeUrl = null
+        if (page.url == resume) return false
+        navigator.openUrl(resume)
+        return true
+    }
+
+    /** Reacts to the kind of page that loaded. Returns true when nothing further should run. */
+    private fun routeByPageType(view: WebView?, page: EnginePage): Boolean = when {
+        !isEngineHidden -> {
+            // In AUTH mode, always verify any usable O'Reilly page (including a chapter or
+            // book overview landing page) before unlocking the app.
+            when {
+                page.isUsableOreilly -> {
+                    auth.verifySessionCapability(view, page.url)
+                    true
+                }
+                page.isOreilly && page.isLoginUrl && prefs.hasConfiguredPortal -> {
+                    auth.bounceOreillyLoginToPortal()
+                    true
+                }
+                page.isOreilly && page.isTempAccess -> {
+                    auth.onAuthDeadEnd()
+                    true
+                }
+                !page.isOreilly -> {
+                    // Library login / SSO / CAPTCHA page — render it so the user can sign in.
+                    auth.onLibraryPageShown(view)
+                    false
+                }
+                else -> false
+            }
+        }
+        page.isBookOverview -> {
+            if (engine.activePurpose == HiddenLoadPurpose.DISPLAY) {
+                view?.evaluateJavascript(ReaderScriptInjector.buildResolveBookStartChapterScript(), null)
+            }
+            false
+        }
+        page.isChapter -> {
+            view?.evaluateJavascript(ReaderScriptInjector.buildExtractChapterScript(), null)
+            false
+        }
+        engine.activePurpose == HiddenLoadPurpose.DISPLAY -> handleDisplayLoadMissedChapter(page)
+        else -> {
+            // A background preload was redirected to login / a non-chapter page: bail out cleanly.
+            reader.abortBackgroundLoad(sessionLost = !page.isOreilly || page.isLoginUrl)
+            false
+        }
+    }
+
+    /** The user asked to open a chapter, but the engine landed somewhere else. */
+    private fun handleDisplayLoadMissedChapter(page: EnginePage): Boolean {
+        val requestedChapter = engine.activeUrl
+        engine.clearRequest()
+        return when {
+            !page.isOreilly -> {
+                // Redirected to the library portal / EZproxy / SSO login — require sign-in.
+                auth.invalidateSession(resumeUrl = requestedChapter)
+                reader.setChapterNavLoading(false)
+                binding.progressBar.visibility = View.GONE
+                auth.showAuthRequiredPrompt()
+                false
+            }
+            page.isLoginUrl && prefs.hasConfiguredPortal -> {
+                // Redirected to O'Reilly's login page — require sign-in via the library portal.
+                auth.invalidateSession(resumeUrl = requestedChapter)
+                reader.setChapterNavLoading(false)
+                binding.progressBar.visibility = View.GONE
+                auth.showAuthRequiredPrompt()
+                true
+            }
+            !page.isTempAccess -> {
+                // Landed on O'Reilly home or another non-chapter page — go to the native Home.
+                if (reader.isChapterNavLoading) {
+                    reader.setChapterNavLoading(false)
+                }
+                binding.progressBar.visibility = View.GONE
+                navigator.showLibraryHome()
+                true
+            }
+            else -> false
+        }
+    }
+
+    // endregion
+}
