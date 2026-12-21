@@ -81,7 +81,12 @@ class LibraryHomeController(
             .filter { seenBooks.add(ReaderSessionController.extractBookKey(it.url)) }
             .take(MAX_CONTINUE_READING)
             .map { HomeCard(it.url, it.title, it.scrollPercent, it.lastVisitedAt) }
-        renderSection(history, binding.continueReadingList, binding.emptyContinueReading)
+        renderSection(history, binding.continueReadingList, binding.emptyContinueReading) { card, title ->
+            activity.confirmRemoveFromHistory(title) {
+                db.deleteHistoryForBook(card.url)
+                refresh()
+            }
+        }
 
         val bookmarks = db.getBookmarks()
             .take(MAX_BOOKMARKS)
@@ -89,14 +94,26 @@ class LibraryHomeController(
         renderSection(bookmarks, binding.homeBookmarksList, binding.emptyHomeBookmarks)
     }
 
-    private fun renderSection(cards: List<HomeCard>, container: LinearLayout, emptyView: TextView) {
+    private fun renderSection(
+        cards: List<HomeCard>,
+        container: LinearLayout,
+        emptyView: TextView,
+        onDelete: ((HomeCard, String) -> Unit)? = null
+    ) {
         backfillTruncatedTitles(cards)
         container.removeAllViews()
         emptyView.visibility = if (cards.isEmpty()) View.VISIBLE else View.GONE
         cards.forEach { entry ->
             val card = ItemProgressCardBinding.inflate(activity.layoutInflater, container, false)
             val pct = db.getOverallBookProgress(entry.url, entry.scrollPercent)
-            card.txtCardTitle.text = ReaderSessionController.extractBookTitle(entry.title, entry.url)
+            // Only history cards can be deleted; bookmarks keep their own naming rules.
+            val title = if (onDelete != null) {
+                ReaderSessionController.historyDisplayTitle(entry.title, entry.url)
+            } else {
+                ReaderSessionController.extractBookTitle(entry.title, entry.url)
+            }
+            card.txtCardTitle.text = title
+            if (onDelete != null) card.bindDelete(title) { onDelete(entry, title) }
             card.txtCardSubtitle.text = DateUtils.getRelativeTimeSpanString(entry.timestamp)
             card.progressCard.progress = pct
             card.txtProgressPercent.text = "$pct%"

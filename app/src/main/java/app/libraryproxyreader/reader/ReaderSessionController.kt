@@ -296,6 +296,25 @@ class ReaderSessionController {
             return overlap >= 2 || (overlap.toDouble() / slugWords.size.toDouble()) >= 0.4
         }
 
+        /**
+         * The title a book's history entry keeps. Chapter pages only report chapter names, so the
+         * stored title stays, and a new entry starts from the URL slug until the catalog title
+         * replaces it (see BookTitleResolver).
+         */
+        fun pickHistoryTitle(existingTitle: String, newTitle: String, url: String): String =
+            existingTitle.ifBlank { slugToTitle(url).ifBlank { newTitle.trim() } }
+
+        /**
+         * A history entry's title as shown. It is already a book title, so unlike a raw page
+         * title it isn't second-guessed: "Introduction to Algorithms" is not a chapter.
+         */
+        fun historyDisplayTitle(title: String, url: String): String {
+            val stored = title.trim()
+            val unusable = stored.isBlank() || stored.startsWith("http://", true) ||
+                stored.startsWith("https://", true) || stored.equals("Universal Content Viewer", ignoreCase = true)
+            return if (unusable) slugToTitle(url).ifBlank { stored } else stored
+        }
+
         fun isLikelySlugTitle(title: String, url: String): Boolean {
             val t = title.trim()
             if (t.isBlank()) return true
@@ -329,6 +348,18 @@ class ReaderSessionController {
         fun extractBookKey(url: String): String {
             val clean = url.substringBefore("#").substringBefore("?").lowercase()
             return BOOK_KEY_REGEX.find(clean)?.value ?: clean
+        }
+
+        /**
+         * The stored URLs from [historyUrls] that belong to the same book as [url]. An overview
+         * URL without its trailing slash counts as the same book.
+         */
+        fun historyUrlsForBook(historyUrls: List<String>, url: String): List<String> {
+            if (url.isBlank()) return emptyList()
+            fun key(value: String) =
+                extractBookKey(value.substringBefore("#").substringBefore("?").trimEnd('/') + "/")
+            val target = key(url)
+            return historyUrls.filter { key(it) == target }
         }
 
         fun extractFileName(url: String): String {

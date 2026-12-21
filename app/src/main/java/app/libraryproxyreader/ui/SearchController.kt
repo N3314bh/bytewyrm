@@ -226,7 +226,7 @@ class SearchController(
             } else {
                 url
             }
-            db.recordHistory(targetUrl, title, db.getScrollProgress(targetUrl))
+            db.recordHistory(targetUrl, title, db.getRestorePercent(targetUrl), catalogTitle = title)
         }
         navigator.openUrl(url)
     }

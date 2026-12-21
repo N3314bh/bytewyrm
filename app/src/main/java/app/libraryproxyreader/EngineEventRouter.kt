@@ -74,7 +74,11 @@ class EngineEventRouter(
         onBookTitleResolved = { bookKey, fullTitle ->
             onUi {
                 if (bookKey.isNotBlank() && fullTitle.isNotBlank()) {
-                    db.updateBookTitleByKey(bookKey, fullTitle)
+                    db.updateHistoryTitleByKey(bookKey, fullTitle)
+                    val bookUrl = "https://learning.oreilly.com$bookKey"
+                    db.updateSlugBookmarkTitles(
+                        bookKey, ReaderSessionController.extractBookTitle("", bookUrl), fullTitle
+                    )
                     navigator.refreshLibraryHomeIfShowing()
                 }
             }
@@ -119,9 +123,6 @@ class EngineEventRouter(
             if (safeTitle.isNotBlank() && !safeTitle.equals("Webpage not available", ignoreCase = true)) {
                 state.currentTitle = safeTitle
                 binding.toolbar.title = safeTitle
-                if (state.currentUrl.isNotBlank()) {
-                    db.recordHistory(state.currentUrl, state.currentTitle, state.currentScrollPercent)
-                }
             }
         }
     }
@@ -254,7 +255,11 @@ class EngineEventRouter(
         }
     }
 
-    /** Updates current page/title/history when the WebView is visible; returns saved scroll %. */
+    /**
+     * Updates the current page/title when the WebView is visible; returns saved scroll %.
+     * History is not recorded here: sign-in navigation (e.g. Back to an earlier page) must not
+     * bring back a book the user deleted. The native reader records what is actually read.
+     */
     private fun recordPageVisit(view: WebView?, page: EnginePage): Int {
         val url = page.url
         if (!isEngineHidden) {
@@ -264,11 +269,7 @@ class EngineEventRouter(
             binding.toolbar.title = pageTitle
             prefs.lastUrl = url
         }
-        val savedProgress = db.getScrollProgress(url)
-        if (!isEngineHidden) {
-            db.recordHistory(url, state.currentTitle, savedProgress)
-        }
-        return savedProgress
+        return db.getScrollProgress(url)
     }
 
     /** Runs (or abandons) a search that was waiting for the engine to reach O'Reilly. */

@@ -12,6 +12,7 @@ import app.libraryproxyreader.databinding.ActivityListBinding
 import app.libraryproxyreader.reader.ReaderSessionController
 import app.libraryproxyreader.ui.BookProgressAdapter
 import app.libraryproxyreader.ui.BookProgressRow
+import app.libraryproxyreader.ui.confirmRemoveFromHistory
 
 class HistoryActivity : AppCompatActivity() {
 
@@ -38,10 +39,18 @@ class HistoryActivity : AppCompatActivity() {
         }
         binding.emptyView.text = getString(R.string.empty_history)
 
-        adapter = BookProgressAdapter { row ->
-            setResult(RESULT_OK, Intent().putExtra(MainActivity.EXTRA_OPEN_URL, row.url))
-            finish()
-        }
+        adapter = BookProgressAdapter(
+            onClick = { row ->
+                setResult(RESULT_OK, Intent().putExtra(MainActivity.EXTRA_OPEN_URL, row.url))
+                finish()
+            },
+            onDelete = { row ->
+                confirmRemoveFromHistory(row.title) {
+                    db.deleteHistoryForBook(row.url)
+                    loadHistory()
+                }
+            }
+        )
 
         val padH = (16 * resources.displayMetrics.density).toInt()
         val padV = (12 * resources.displayMetrics.density).toInt()
@@ -62,7 +71,7 @@ class HistoryActivity : AppCompatActivity() {
                 val overallPct = db.getOverallBookProgress(entry.url, entry.scrollPercent)
                 BookProgressRow(
                     url = entry.url,
-                    title = ReaderSessionController.extractBookTitle(entry.title, entry.url),
+                    title = ReaderSessionController.historyDisplayTitle(entry.title, entry.url),
                     subtitle = relTime.toString(),
                     progressPercent = overallPct
                 )

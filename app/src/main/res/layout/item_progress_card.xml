@@ -16,7 +16,10 @@
         android:layout_height="wrap_content"
         android:gravity="center_vertical"
         android:orientation="horizontal"
-        android:padding="12dp">
+        android:paddingStart="12dp"
+        android:paddingTop="12dp"
+        android:paddingEnd="8dp"
+        android:paddingBottom="12dp">
 
         <com.google.android.material.card.MaterialCardView
             android:layout_width="48dp"
@@ -47,6 +50,8 @@
                 android:id="@+id/txtCardTitle"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
+                android:ellipsize="end"
+                android:maxLines="3"
                 android:textAppearance="@style/TextAppearance.Material3.TitleSmall" />
 
             <TextView
@@ -88,6 +93,16 @@
                 android:textSize="10sp"
                 android:textStyle="bold" />
         </FrameLayout>
+
+        <ImageButton
+            android:id="@+id/btnCardDelete"
+            android:layout_width="48dp"
+            android:layout_height="48dp"
+            android:background="?attr/selectableItemBackgroundBorderless"
+            android:scaleType="center"
+            android:src="@drawable/ic_delete"
+            android:visibility="gone"
+            app:tint="?android:attr/textColorSecondary" />
 
     </LinearLayout>
 

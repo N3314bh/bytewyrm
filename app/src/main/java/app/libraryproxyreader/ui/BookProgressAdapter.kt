@@ -1,8 +1,10 @@
 package app.libraryproxyreader.ui
 
 import android.view.LayoutInflater
+import android.view.View
 import android.view.ViewGroup
 import androidx.recyclerview.widget.RecyclerView
+import app.libraryproxyreader.R
 import app.libraryproxyreader.databinding.ItemProgressCardBinding
 
 data class BookProgressRow(
@@ -12,9 +14,18 @@ data class BookProgressRow(
     val progressPercent: Int
 )
 
+/** Shows the card's delete button, labelled with the book it removes. */
+fun ItemProgressCardBinding.bindDelete(title: String, onDelete: () -> Unit) {
+    btnCardDelete.visibility = View.VISIBLE
+    btnCardDelete.contentDescription =
+        root.context.getString(R.string.action_remove_from_history, title)
+    btnCardDelete.setOnClickListener { onDelete() }
+}
+
 class BookProgressAdapter(
     private val items: MutableList<BookProgressRow> = mutableListOf(),
-    private val onClick: (BookProgressRow) -> Unit
+    private val onClick: (BookProgressRow) -> Unit,
+    private val onDelete: (BookProgressRow) -> Unit
 ) : RecyclerView.Adapter<BookProgressAdapter.ViewHolder>() {
 
     class ViewHolder(val binding: ItemProgressCardBinding) : RecyclerView.ViewHolder(binding.root)
@@ -35,6 +46,7 @@ class BookProgressAdapter(
         holder.binding.txtProgressPercent.text = "$pct%"
         BookCoverLoader.load(holder.binding.imgBookCover, item.url)
         holder.binding.root.setOnClickListener { onClick(item) }
+        holder.binding.bindDelete(item.title) { onDelete(item) }
     }
 
     override fun getItemCount(): Int = items.size

@@ -10,14 +10,15 @@ import java.net.HttpURLConnection
 import java.net.URL
 
 /**
- * Replaces slug-looking book titles in history/bookmarks (e.g. "learning-python") with the
- * real title from the O'Reilly search API, using the engine WebView's session cookies.
- * Each book is attempted at most once per app session.
+ * Sets history titles to the book's catalog title from the O'Reilly search API, using the engine
+ * WebView's session cookies: a stored title may be a chapter's name. Bookmarks are renamed too
+ * when theirs is only the URL slug. Each book is attempted at most once per app session.
  */
 class BookTitleResolver(private val db: ReaderDatabase) {
 
     /** Only touched on the main thread. */
     private val attemptedBookKeys = mutableSetOf<String>()
+    private val failedAttempts = mutableMapOf<String, Int>()
     private val mainHandler = Handler(Looper.getMainLooper())
 
     /**
@@ -34,29 +35,32 @@ class BookTitleResolver(private val db: ReaderDatabase) {
         val origin = activeOrigin.trim().trimEnd('/')
         if (origin.isBlank()) return
 
-        val toFetch = mutableListOf<Pair<String, String>>()
-        for ((url, rawTitle) in entries) {
+        val toFetch = mutableListOf<Triple<String, String, String>>()
+        for ((url, _) in entries) {
             val bookKey = ReaderSessionController.extractBookKey(url).lowercase()
             val isbn = ReaderSessionController.extractBookIsbn(url)
             if (bookKey.isBlank() || isbn.isBlank() || bookKey in attemptedBookKeys) continue
-            val displayed = ReaderSessionController.extractBookTitle(rawTitle, url)
-            if (ReaderSessionController.isLikelySlugTitle(rawTitle, url) ||
-                ReaderSessionController.isLikelySlugTitle(displayed, url)
-            ) {
-                attemptedBookKeys.add(bookKey)
-                toFetch.add(bookKey to isbn)
-            }
+            attemptedBookKeys.add(bookKey)
+            toFetch.add(Triple(bookKey, isbn, ReaderSessionController.extractBookTitle("", url)))
         }
         if (toFetch.isEmpty()) return
 
         Thread {
             var updatedAny = false
-            for ((bookKey, isbn) in toFetch) {
+            for ((bookKey, isbn, slug) in toFetch) {
                 val apiUrl = "$origin/api/v2/search/?query=${Uri.encode(isbn)}&limit=1"
                 val resolvedTitle = fetchFullBookTitle(apiUrl)
                 if (!resolvedTitle.isNullOrBlank()) {
-                    db.updateBookTitleByKey(bookKey, resolvedTitle)
+                    db.updateHistoryTitleByKey(bookKey, resolvedTitle)
+                    db.updateSlugBookmarkTitles(bookKey, slug, resolvedTitle)
                     updatedAny = true
+                } else {
+                    // Try once more on a later refresh: the session may just have expired.
+                    mainHandler.post {
+                        val failures = (failedAttempts[bookKey] ?: 0) + 1
+                        failedAttempts[bookKey] = failures
+                        if (failures < 2) attemptedBookKeys.remove(bookKey)
+                    }
                 }
             }
             if (updatedAny) {

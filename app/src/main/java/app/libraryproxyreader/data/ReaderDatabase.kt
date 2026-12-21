@@ -4,6 +4,7 @@ import android.content.ContentValues
 import android.content.Context
 import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
+import app.libraryproxyreader.util.Perf
 import app.libraryproxyreader.BookmarkEntry
 import app.libraryproxyreader.HistoryEntry
 import app.libraryproxyreader.reader.BookChapterMeta
@@ -135,7 +136,16 @@ class ReaderDatabase(context: Context) :
         return list
     }
 
-    fun recordHistory(url: String, title: String, scrollPercent: Int = 0) {
+    /** [catalogTitle] is the book's title from search results, which replaces a stored one. */
+    fun recordHistory(url: String, title: String, scrollPercent: Int = 0, catalogTitle: String = "") =
+        Perf.time("record history (UI)") {
+            writeHistory(url, title, scrollPercent)
+            if (catalogTitle.isNotBlank()) {
+                updateHistoryTitleByKey(ReaderSessionController.extractBookKey(url.substringBefore("#")), catalogTitle)
+            }
+        }
+
+    private fun writeHistory(url: String, title: String, scrollPercent: Int) {
         if (url.isBlank() || url.startsWith("about:") || url.startsWith("data:")) return
         if (title.equals("Webpage not available", ignoreCase = true)) return
         val cleanUrl = url.substringBefore("#")
@@ -166,7 +176,7 @@ class ReaderDatabase(context: Context) :
                     arrayOf("%$bookKey%", cleanUrl)
                 )
             }
-            val bestTitle = pickBestBookTitle(preservedTitle, title, cleanUrl)
+            val bestTitle = ReaderSessionController.pickHistoryTitle(preservedTitle, title, cleanUrl)
             val values = ContentValues().apply {
                 put("url", cleanUrl)
                 put("title", bestTitle.ifBlank { cleanUrl })
@@ -186,36 +196,25 @@ class ReaderDatabase(context: Context) :
         trimHistory()
     }
 
-    private fun pickBestBookTitle(existingTitle: String, newTitle: String, url: String): String {
-        val cleanedNew = ReaderSessionController.extractBookTitle(newTitle, url)
-        val cleanedExisting = if (existingTitle.isNotBlank()) {
-            ReaderSessionController.extractBookTitle(existingTitle, url)
-        } else {
-            ""
-        }
-        if (cleanedExisting.isBlank()) return cleanedNew
-        if (cleanedNew.isBlank()) return cleanedExisting
-        // Keep the fuller book title (e.g. from Search catalog metadata) when a later chapter
-        // visit only reports a short title, subtitle-less title, or URL slug fallback.
-        return if (cleanedExisting.length > cleanedNew.length) cleanedExisting else cleanedNew
-    }
-
-    fun updateBookTitleByKey(bookKey: String, fullTitle: String) {
+    /** Like [updateBookTitleByKey], but leaves bookmark names alone. */
+    fun updateHistoryTitleByKey(bookKey: String, fullTitle: String) {
         val cleanKey = bookKey.trim().lowercase()
         val cleanTitle = fullTitle.trim()
         if (cleanKey.isBlank() || cleanTitle.isBlank()) return
         val values = ContentValues().apply { put("title", cleanTitle) }
-        writableDatabase.update(
-            TABLE_HISTORY,
-            values,
-            "LOWER(url) LIKE ?",
-            arrayOf("%$cleanKey%")
-        )
+        writableDatabase.update(TABLE_HISTORY, values, "LOWER(url) LIKE ?", arrayOf("%$cleanKey%"))
+    }
+
+    /** Renames this book's bookmarks that are only named after the URL slug. */
+    fun updateSlugBookmarkTitles(bookKey: String, slugTitle: String, fullTitle: String) {
+        val cleanKey = bookKey.trim().lowercase()
+        if (cleanKey.isBlank() || slugTitle.isBlank() || fullTitle.isBlank()) return
+        val values = ContentValues().apply { put("title", fullTitle.trim()) }
         writableDatabase.update(
             TABLE_BOOKMARKS,
             values,
-            "LOWER(url) LIKE ?",
-            arrayOf("%$cleanKey%")
+            "LOWER(url) LIKE ? AND LOWER(title) = ?",
+            arrayOf("%$cleanKey%", slugTitle.lowercase())
         )
     }
 
@@ -297,9 +296,18 @@ class ReaderDatabase(context: Context) :
             put("scroll_percent", clamped)
             put("last_visited_at", System.currentTimeMillis())
         }
-        writableDatabase.update(TABLE_HISTORY, values, "url = ?", arrayOf(cleanUrl))
         val bmValues = ContentValues().apply { put("scroll_percent", clamped) }
-        writableDatabase.update(TABLE_BOOKMARKS, bmValues, "url = ?", arrayOf(cleanUrl))
+        Perf.time("save progress (UI)") {
+            val db = writableDatabase
+            db.beginTransaction()
+            try {
+                db.update(TABLE_HISTORY, values, "url = ?", arrayOf(cleanUrl))
+                db.update(TABLE_BOOKMARKS, bmValues, "url = ?", arrayOf(cleanUrl))
+                db.setTransactionSuccessful()
+            } finally {
+                db.endTransaction()
+            }
+        }
     }
 
     fun getScrollProgress(url: String): Int {
@@ -309,6 +317,41 @@ class ReaderDatabase(context: Context) :
             arrayOf(cleanUrl)
         ).use { c ->
             return if (c.moveToFirst()) c.getInt(0) else 0
+        }
+    }
+
+    /**
+     * Saved chapter position to reopen [url] at: its history row, or its bookmark when history
+     * has no row (for example after the book was deleted from history).
+     */
+    fun getRestorePercent(url: String): Int {
+        val cleanUrl = url.substringBefore("#")
+        for (table in listOf(TABLE_HISTORY, TABLE_BOOKMARKS)) {
+            readableDatabase.rawQuery(
+                "SELECT scroll_percent FROM $table WHERE url = ? LIMIT 1",
+                arrayOf(cleanUrl)
+            ).use { c ->
+                if (c.moveToFirst()) return c.getInt(0)
+            }
+        }
+        return 0
+    }
+
+    /** Removes every history entry for the book containing [url]. Bookmarks are kept. */
+    fun deleteHistoryForBook(url: String) {
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            val stored = mutableListOf<String>()
+            db.rawQuery("SELECT url FROM $TABLE_HISTORY", null).use { c ->
+                while (c.moveToNext()) stored.add(c.getString(0))
+            }
+            ReaderSessionController.historyUrlsForBook(stored, url).forEach {
+                db.delete(TABLE_HISTORY, "url = ?", arrayOf(it))
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
         }
     }
 

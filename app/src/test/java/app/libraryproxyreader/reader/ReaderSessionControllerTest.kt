@@ -297,4 +297,25 @@ class ReaderSessionControllerTest {
             ReaderSessionController.findAdjacentTocUrl(proxyTwoCurrent, +1, proxyOneToc)
         )
     }
+
+    @Test
+    fun `history title never comes from a chapter page`() {
+        val url = "https://learning.oreilly.com/library/view/cryptography-algorithms/9781835080030/Text/cover.xhtml"
+        val chapter = "A Brief History and Outline of Cryptography"
+        assertEquals("Cryptography Algorithms", ReaderSessionController.pickHistoryTitle("", chapter, url))
+        assertEquals("Stored Title", ReaderSessionController.pickHistoryTitle("Stored Title", chapter, url))
+    }
+
+    @Test
+    fun `history screens show stored book titles as they are`() {
+        val base = "https://learning.oreilly.com/library/view/"
+        for ((title, slug) in listOf(
+            "Introduction to Algorithms" to "introduction-to-algorithms",
+            "97 Things Every Programmer Should Know" to "97-things-every",
+            "C# 12 in a Nutshell" to "c-12-in"
+        )) {
+            assertEquals(title, ReaderSessionController.historyDisplayTitle(title, "$base$slug/9781234567890/ch01.html"))
+        }
+        assertEquals("C 12 In", ReaderSessionController.historyDisplayTitle("", "${base}c-12-in/9781234567890/"))
+    }
 }
