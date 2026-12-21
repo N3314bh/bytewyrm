@@ -49,7 +49,7 @@ object ImageViewerDialog {
             )
             contentDescription = block.alt
         }
-        ReaderImageLoader.load(imageView, block.imageUrl)
+        ReaderImageLoader.load(imageView, block.imageUrl, block.chapterUrl, fullSize = true)
         root.addView(imageView)
 
         val closeBtn = ImageButton(context).apply {
@@ -133,6 +133,8 @@ object ImageViewerDialog {
         private var lastX = 0f
         private var lastY = 0f
         private var isDragging = false
+        /** Kept here because setImageBitmap clears the old drawable before setting the new one. */
+        private var shownWidth = 0
 
         private val scaleDetector = ScaleGestureDetector(context, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
             override fun onScale(detector: ScaleGestureDetector): Boolean {
@@ -182,6 +184,18 @@ object ImageViewerDialog {
 
         override fun setImageDrawable(drawable: Drawable?) {
             super.setImageDrawable(drawable)
+            // A sharper copy arriving while zoomed must not move what the user is looking at.
+            // (currentScale is still 0 if the superclass constructor calls this.)
+            val previousWidth = shownWidth
+            val width = drawable?.intrinsicWidth ?: 0
+            if (width > 0) shownWidth = width
+            if (currentScale > 1.01f && previousWidth > 0 && width > 0) {
+                val ratio = previousWidth.toFloat() / width
+                fitScale *= ratio
+                drawMatrix.preScale(ratio, ratio)
+                imageMatrix = drawMatrix
+                return
+            }
             post { resetToFit() }
         }
 

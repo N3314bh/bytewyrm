@@ -14,8 +14,10 @@ import android.view.ViewGroup
 import android.webkit.CookieManager
 import android.widget.ImageView
 import android.widget.LinearLayout
+import app.libraryproxyreader.reader.sampleSizeFor
 import java.net.HttpURLConnection
 import java.net.URL
+import java.util.Collections
 import java.util.concurrent.Executors
 
 /**
@@ -35,51 +37,70 @@ object ReaderImageLoader {
         override fun sizeOf(key: String, value: Bitmap): Int = value.byteCount
     }
     private val failedAtMs = mutableMapOf<String, Long>()
+    /** URLs whose inline bitmap is smaller than the original. */
+    private val reducedUrls: MutableSet<String> = Collections.synchronizedSet(HashSet())
     private val executor = Executors.newFixedThreadPool(3)
     private val mainHandler = Handler(Looper.getMainLooper())
 
-    fun load(imageView: ImageView, imageUrl: String, refererUrl: String = "") {
+    /**
+     * Inline images are decoded no narrower than the screen's longer side (so rotating doesn't
+     * soften them). [fullSize] is for the zoomable viewer: it shows the inline bitmap at once
+     * and, only if that one was shrunk, swaps in the original when it arrives.
+     */
+    fun load(imageView: ImageView, imageUrl: String, refererUrl: String = "", fullSize: Boolean = false) {
         imageView.tag = imageUrl
         if (imageUrl.isBlank()) {
             imageView.visibility = View.GONE
             return
         }
 
-        val cached = cache.get(imageUrl)
+        val cacheKey = if (fullSize) "full:$imageUrl" else imageUrl
+        val metrics = imageView.resources.displayMetrics
+        val minWidth = if (fullSize) 0 else maxOf(metrics.widthPixels, metrics.heightPixels)
+        val cached = cache.get(cacheKey)
         if (cached != null) {
             applyBitmap(imageView, cached)
             return
         }
+        val inline = if (fullSize) cache.get(imageUrl) else null
+        if (inline != null) {
+            applyBitmap(imageView, inline)
+            if (imageUrl !in reducedUrls) return
+        }
 
         synchronized(failedAtMs) {
-            val ts = failedAtMs[imageUrl]
+            val ts = failedAtMs[cacheKey]
             if (ts != null && System.currentTimeMillis() - ts < FAILURE_COOLDOWN_MS) {
-                imageView.visibility = View.GONE
+                if (inline == null) imageView.visibility = View.GONE
                 return
             }
         }
 
-        imageView.setImageDrawable(null)
-        imageView.visibility = View.VISIBLE
+        if (inline == null) {
+            imageView.setImageDrawable(null)
+            imageView.visibility = View.VISIBLE
+        }
 
         executor.execute {
             val bitmap = if (imageUrl.startsWith("data:image/", ignoreCase = true)) {
-                decodeDataUri(imageUrl)
+                decodeDataUri(imageUrl, minWidth)
             } else {
-                fetchBitmap(imageUrl, refererUrl)
+                fetchBitmap(imageUrl, refererUrl, minWidth)
             }
             if (bitmap != null) {
-                synchronized(failedAtMs) { failedAtMs.remove(imageUrl) }
-                cache.put(imageUrl, bitmap)
+                synchronized(failedAtMs) { failedAtMs.remove(cacheKey) }
+                // A large original would push the inline images out of the cache.
+                val limit = if (fullSize) MAX_CACHE_BYTES / 2 else MAX_CACHE_BYTES
+                if (bitmap.byteCount <= limit) cache.put(cacheKey, bitmap)
                 mainHandler.post {
                     if (imageView.tag == imageUrl) {
                         applyBitmap(imageView, bitmap)
                     }
                 }
             } else {
-                synchronized(failedAtMs) { failedAtMs[imageUrl] = System.currentTimeMillis() }
+                synchronized(failedAtMs) { failedAtMs[cacheKey] = System.currentTimeMillis() }
                 mainHandler.post {
-                    if (imageView.tag == imageUrl) {
+                    if (imageView.tag == imageUrl && inline == null) {
                         imageView.visibility = View.GONE
                     }
                 }
@@ -115,7 +136,20 @@ object ReaderImageLoader {
         synchronized(failedAtMs) { failedAtMs.clear() }
     }
 
-    private fun decodeDataUri(dataUri: String): Bitmap? {
+    /** Halves the image while it stays at least [minWidth] wide; 0 means never. */
+    private fun decode(url: String, bytes: ByteArray, minWidth: Int): Bitmap? {
+        val options = BitmapFactory.Options()
+        if (minWidth > 0) {
+            options.inJustDecodeBounds = true
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options)
+            options.inJustDecodeBounds = false
+            options.inSampleSize = sampleSizeFor(options.outWidth, minWidth)
+            if (options.inSampleSize > 1) reducedUrls.add(url) else reducedUrls.remove(url)
+        }
+        return BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options)
+    }
+
+    private fun decodeDataUri(dataUri: String, minWidth: Int): Bitmap? {
         return runCatching {
             val comma = dataUri.indexOf(',')
             if (comma < 0) return null
@@ -123,13 +157,13 @@ object ReaderImageLoader {
             val payload = dataUri.substring(comma + 1)
             if (!meta.contains(";base64", ignoreCase = true)) return null
             val bytes = Base64.decode(payload, Base64.DEFAULT)
-            BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+            decode(dataUri, bytes, minWidth)
         }.onFailure {
             Log.w(TAG, "Failed to decode data URI image", it)
         }.getOrNull()
     }
 
-    private fun fetchBitmap(urlStr: String, refererUrl: String): Bitmap? {
+    private fun fetchBitmap(urlStr: String, refererUrl: String, minWidth: Int): Bitmap? {
         return runCatching {
             val host = Uri.parse(urlStr).host?.lowercase().orEmpty()
             val refererHost = Uri.parse(refererUrl).host?.lowercase().orEmpty()
@@ -160,7 +194,7 @@ object ReaderImageLoader {
                 val contentType = conn.contentType.orEmpty().lowercase()
                 if (code in 200..299 && !contentType.startsWith("text/html")) {
                     val bytes = conn.inputStream.use { it.readBytes() }
-                    val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                    val bmp = decode(urlStr, bytes, minWidth)
                     if (bmp == null) {
                         Log.w(TAG, "Decode returned null ($contentType, ${bytes.size} bytes) for $urlStr")
                     }
