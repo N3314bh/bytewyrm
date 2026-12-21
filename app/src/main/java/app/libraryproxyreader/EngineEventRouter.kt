@@ -20,6 +20,7 @@ import app.libraryproxyreader.reader.HiddenLoadPurpose
 import app.libraryproxyreader.reader.ReaderSessionController
 import app.libraryproxyreader.ui.ReaderController
 import app.libraryproxyreader.ui.SearchController
+import app.libraryproxyreader.util.Perf
 import app.libraryproxyreader.util.UrlUtils
 import app.libraryproxyreader.web.EnginePage
 import app.libraryproxyreader.web.EngineRequestFilter
@@ -204,7 +205,7 @@ class EngineEventRouter(
         override fun onPageFinished(view: WebView?, url: String?) {
             super.onPageFinished(view, url)
             binding.swipeRefresh.isRefreshing = false
-            CookieManager.getInstance().flush()
+            Perf.time("cookie flush (UI)") { CookieManager.getInstance().flush() }
             if (!url.isNullOrBlank()) {
                 handlePageFinished(view, url)
             }

@@ -33,6 +33,7 @@ import app.libraryproxyreader.ui.ReaderSettingsSheet
 import app.libraryproxyreader.ui.SearchController
 import app.libraryproxyreader.ui.isNightUi
 import app.libraryproxyreader.util.DeepLinks
+import app.libraryproxyreader.util.Perf
 import app.libraryproxyreader.util.UrlUtils
 import app.libraryproxyreader.web.HiddenEngine
 import app.libraryproxyreader.web.ReaderScriptInjector
@@ -95,6 +96,7 @@ class MainActivity : AppCompatActivity(), AppNavigator {
         chrome.updateSystemBarAppearance(isNightUi(prefs))
         chrome.setup()
         val isDebuggable = (applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0
+        Perf.enabled = isDebuggable
         engine.configure(enableDebugging = isDebuggable, blockNetworkImage = state.uiMode != UiMode.AUTH)
         engineRouter.attach()
         reader.setup()
