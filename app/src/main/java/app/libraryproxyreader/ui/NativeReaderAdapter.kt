@@ -6,6 +6,11 @@ import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.text.SpannableStringBuilder
 import android.text.Spanned
+import android.text.SpannedString
+import android.text.SpannableString
+import android.text.style.ForegroundColorSpan
+import android.text.style.LeadingMarginSpan
+import android.util.LruCache
 import android.text.TextPaint
 import android.text.method.LinkMovementMethod
 import android.text.style.ClickableSpan
@@ -26,10 +31,12 @@ import app.libraryproxyreader.ReaderTextAlign
 import app.libraryproxyreader.ReaderTheme
 import app.libraryproxyreader.data.ReaderPreferences
 import app.libraryproxyreader.reader.BlockTextAlign
+import app.libraryproxyreader.reader.EntryLayout
 import app.libraryproxyreader.reader.ChapterHtmlParser
 import app.libraryproxyreader.reader.ReaderBlock
 import app.libraryproxyreader.reader.ReaderPalette
 import app.libraryproxyreader.reader.ReaderSessionController
+import app.libraryproxyreader.util.Perf
 
 class NativeReaderAdapter(
     private val prefs: ReaderPreferences,
@@ -39,6 +46,19 @@ class NativeReaderAdapter(
 ) : RecyclerView.Adapter<RecyclerView.ViewHolder>() {
 
     private val items = mutableListOf<ReaderBlock>()
+
+    private data class TextKey(
+        val chapterUrl: String,
+        val html: String,
+        val link: Int,
+        val codeBackground: Int,
+        val underlineLinks: Boolean
+    )
+
+    /** Converted HTML, so scrolling back doesn't convert it again. Sized by source characters. */
+    private val renderedText = object : LruCache<TextKey, CharSequence>(MAX_RENDERED_CHARS) {
+        override fun sizeOf(key: TextKey, value: CharSequence): Int = key.html.length
+    }
 
     fun setBlocks(newBlocks: List<ReaderBlock>) {
         items.clear()
@@ -73,14 +93,34 @@ class NativeReaderAdapter(
 
     fun lastChapterUrl(): String? = items.lastOrNull()?.chapterUrl
 
-    fun findAnchorPosition(chapterUrl: String, anchorId: String): Int {
+    fun findAnchorPosition(
+        chapterUrl: String,
+        anchorId: String,
+        restrictToChapter: Boolean = false
+    ): Int {
         if (anchorId.isBlank()) return -1
         val targetChapter = ReaderSessionController.canonicalChapterKey(chapterUrl)
-        val sameChapter = items.indexOfFirst {
+        val sameChapterExact = items.indexOfFirst {
             ReaderSessionController.canonicalChapterKey(it.chapterUrl) == targetChapter && anchorId in it.anchorIds
         }
-        if (sameChapter >= 0) return sameChapter
-        return items.indexOfFirst { anchorId in it.anchorIds }
+        if (sameChapterExact >= 0) return sameChapterExact
+        val sameChapterIgnoreCase = items.indexOfFirst { block ->
+            ReaderSessionController.canonicalChapterKey(block.chapterUrl) == targetChapter &&
+                block.anchorIds.any { it.equals(anchorId, ignoreCase = true) }
+        }
+        if (sameChapterIgnoreCase >= 0 || restrictToChapter) return sameChapterIgnoreCase
+        val anyExact = items.indexOfFirst { anchorId in it.anchorIds }
+        if (anyExact >= 0) return anyExact
+        return items.indexOfFirst { block ->
+            block.anchorIds.any { it.equals(anchorId, ignoreCase = true) }
+        }
+    }
+
+    fun findChapterStartPosition(chapterUrl: String): Int {
+        val targetChapter = ReaderSessionController.canonicalChapterKey(chapterUrl)
+        return items.indexOfFirst {
+            ReaderSessionController.canonicalChapterKey(it.chapterUrl) == targetChapter
+        }
     }
 
     fun computeChapterProgress(chapterUrl: String, firstVisible: Int, lastVisible: Int): Int {
@@ -208,9 +248,13 @@ class NativeReaderAdapter(
                     layoutParams = matchWrap()
                 }
                 val bullet = TextView(ctx).apply {
+                    // Grows for numbers like "469." instead of wrapping them.
                     layoutParams = LinearLayout.LayoutParams(
-                        dp(ctx, 24), ViewGroup.LayoutParams.WRAP_CONTENT
+                        ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
                     )
+                    minWidth = dp(ctx, 24)
+                    setPadding(0, 0, dp(ctx, 4), 0)
+                    maxLines = 1
                 }
                 val body = createBodyTextView(ctx).apply {
                     layoutParams = LinearLayout.LayoutParams(
@@ -323,7 +367,10 @@ class NativeReaderAdapter(
         onBindViewHolder(holder, position)
     }
 
-    override fun onBindViewHolder(holder: RecyclerView.ViewHolder, position: Int) {
+    override fun onBindViewHolder(holder: RecyclerView.ViewHolder, position: Int) =
+        Perf.time("bind block (UI)") { bind(holder, position) }
+
+    private fun bind(holder: RecyclerView.ViewHolder, position: Int) {
         val block = items[position]
         val ctx = holder.itemView.context
         val palette = currentPalette()
@@ -374,10 +421,18 @@ class NativeReaderAdapter(
 
             is ReaderBlock.Paragraph -> {
                 val tv = (holder as TextVH).textView
-                tv.setPadding(marginH, topPad, marginH, botPad)
-                tv.setTextColor(palette.textPrimary)
-                tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, bodySp)
-                tv.setLineSpacing(0f, lineMult)
+                if (block.isFootnote) {
+                    val footnoteIndent = marginH + dp(ctx, 14)
+                    tv.setPadding(footnoteIndent, topPad, marginH, botPad)
+                    tv.setTextColor(palette.textSecondary)
+                    tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, bodySp * 0.85f)
+                    tv.setLineSpacing(0f, (lineMult * 0.94f).coerceAtLeast(1.2f))
+                } else {
+                    tv.setPadding(marginH, topPad, marginH, botPad)
+                    tv.setTextColor(palette.textPrimary)
+                    tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, bodySp)
+                    tv.setLineSpacing(0f, lineMult)
+                }
                 tv.setTypeface(typeface, Typeface.NORMAL)
                 tv.text = renderHtml(block.chapterUrl, block.html, palette)
                 tv.movementMethod = LinkMovementMethod.getInstance()
@@ -389,15 +444,24 @@ class NativeReaderAdapter(
                 val extraIndent = dp(ctx, block.indentLevel * 18)
                 vh.root.setPadding(marginH + extraIndent, topPad, marginH, botPad)
                 vh.bullet.text = block.bullet
+                vh.bullet.visibility = if (block.hidesMarker) View.GONE else View.VISIBLE
                 vh.bullet.setTextColor(palette.textSecondary)
                 vh.bullet.setTextSize(TypedValue.COMPLEX_UNIT_SP, bodySp)
                 vh.body.setTextColor(palette.textPrimary)
                 vh.body.setTextSize(TypedValue.COMPLEX_UNIT_SP, bodySp)
                 vh.body.setLineSpacing(0f, lineMult)
                 vh.body.setTypeface(typeface, Typeface.NORMAL)
-                vh.body.text = renderHtml(block.chapterUrl, block.html, palette)
+                val layout = block.layout
+                vh.body.setPadding(0, 0, 0, 0)
+                vh.body.background = null
+                (vh.body.layoutParams as LinearLayout.LayoutParams).leftMargin = 0
+                if (layout == null) {
+                    vh.body.text = renderHtml(block.chapterUrl, block.html, palette)
+                } else {
+                    bindEntry(ctx, vh, block, layout, palette, bodySp, typeface)
+                }
                 vh.body.movementMethod = LinkMovementMethod.getInstance()
-                applyTextLayout(vh.body, isProse = true, blockAlign = block.textAlign)
+                applyTextLayout(vh.body, isProse = layout == null, blockAlign = block.textAlign)
             }
 
             is ReaderBlock.Quote -> {
@@ -560,7 +624,72 @@ class NativeReaderAdapter(
         }
     }
 
-    private fun renderHtml(chapterUrl: String, html: String, palette: ReaderPalette): CharSequence {
+    /** A Contents-style entry, laid out as the publisher does. An explicit font choice still wins. */
+    private fun bindEntry(
+        ctx: Context,
+        vh: ListVH,
+        block: ReaderBlock.ListItem,
+        layout: EntryLayout,
+        palette: ReaderPalette,
+        bodySp: Float,
+        typeface: Typeface
+    ) {
+        val bodyPx = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, bodySp, ctx.resources.displayMetrics)
+        val face = if (layout.isSans && prefs.readerFont == ReaderFont.DEFAULT) Typeface.SANS_SERIF else typeface
+        vh.body.setTextSize(TypedValue.COMPLEX_UNIT_SP, bodySp * layout.fontScale)
+        vh.body.setTypeface(face, if (layout.isBold) Typeface.BOLD else Typeface.NORMAL)
+
+        val text = SpannableString(renderHtml(block.chapterUrl, block.html, palette, underlineLinks = false))
+        // CSS: text-indent moves the first line relative to the margin (negative = hanging).
+        // Capped so large fonts on a narrow screen still leave room for the words.
+        val maxMargin = ctx.resources.displayMetrics.widthPixels * 2 / 5
+        val margin = (layout.marginLeft * bodyPx).toInt().coerceAtMost(maxMargin)
+        val first = (margin + (layout.textIndent * bodyPx).toInt()).coerceAtLeast(0)
+        val box = layout.background.takeIf { it.isNotBlank() }
+            ?.let { runCatching { Color.parseColor(it) }.getOrNull() }
+        // A box starts at the margin, so there the margin goes outside the view.
+        val rest = if (box != null) 0 else margin
+        val firstLine = if (box != null) (first - margin).coerceAtLeast(0) else first
+        // text-indent applies once, not again after each line break.
+        val firstEnd = text.indexOf('\n').let { if (it < 0) text.length else it + 1 }
+        text.setSpan(LeadingMarginSpan.Standard(firstLine, rest), 0, firstEnd, Spanned.SPAN_INCLUSIVE_INCLUSIVE)
+        if (firstEnd < text.length) {
+            text.setSpan(LeadingMarginSpan.Standard(rest), firstEnd, text.length, Spanned.SPAN_INCLUSIVE_INCLUSIVE)
+        }
+
+        if (box != null) {
+            (vh.body.layoutParams as LinearLayout.LayoutParams).leftMargin = margin
+            vh.body.setBackgroundColor(box)
+            vh.body.setPadding(dp(ctx, 6), dp(ctx, 2), dp(ctx, 6), dp(ctx, 2))
+            runCatching { Color.parseColor(layout.textColor) }.getOrNull()?.let { color ->
+                vh.body.setTextColor(color)
+                // Links take the box's text colour so they stay readable on it.
+                text.getSpans(0, text.length, ClickableSpan::class.java).forEach {
+                    text.setSpan(ForegroundColorSpan(color), text.getSpanStart(it), text.getSpanEnd(it), 0)
+                }
+            }
+        }
+        vh.body.text = text
+    }
+
+    private fun renderHtml(
+        chapterUrl: String,
+        html: String,
+        palette: ReaderPalette,
+        underlineLinks: Boolean = true
+    ): CharSequence {
+        val key = TextKey(chapterUrl, html, palette.link, palette.codeBackground, underlineLinks)
+        return renderedText.get(key)
+            ?: Perf.time("convert block text (UI)") { convertHtml(chapterUrl, html, palette, underlineLinks) }
+                .also { renderedText.put(key, it) }
+    }
+
+    private fun convertHtml(
+        chapterUrl: String,
+        html: String,
+        palette: ReaderPalette,
+        underlineLinks: Boolean
+    ): CharSequence {
         val spanned = HtmlCompat.fromHtml(html, HtmlCompat.FROM_HTML_MODE_COMPACT)
         val ssb = SpannableStringBuilder(spanned)
         // Trim leading/trailing whitespace & newlines injected by HtmlCompat so every line starts flush.
@@ -585,7 +714,7 @@ class NativeReaderAdapter(
 
                 override fun updateDrawState(ds: TextPaint) {
                     ds.color = palette.link
-                    ds.isUnderlineText = true
+                    ds.isUnderlineText = underlineLinks
                 }
             }, start, end, flags)
         }
@@ -601,7 +730,7 @@ class NativeReaderAdapter(
                 )
             }
         }
-        return ssb
+        return SpannedString(ssb)
     }
 
     private fun applyTextLayout(tv: TextView, isProse: Boolean, blockAlign: BlockTextAlign? = null) {
@@ -696,11 +825,17 @@ class NativeReaderAdapter(
         val prev = items.getOrNull(position - 1)
         val next = items.getOrNull(position + 1)
 
-        val currTop = desiredTopMarginDp(curr, position)
-        val currBottom = desiredBottomMarginDp(curr, next)
-        val topDp = if (prev == null) currTop else maxOf(desiredBottomMarginDp(prev, curr), currTop)
+        val currTop = entryMarginDp(curr, above = true) ?: desiredTopMarginDp(curr, position)
+        val currBottom = entryMarginDp(curr, above = false) ?: desiredBottomMarginDp(curr, next)
+        val topDp = if (prev == null) currTop else maxOf(entryMarginDp(prev, above = false) ?: desiredBottomMarginDp(prev, curr), currTop)
         val bottomDp = if (next == null) currBottom else 0
         return scaledDp(ctx, topDp, scale) to scaledDp(ctx, bottomDp, scale)
+    }
+
+    private fun entryMarginDp(block: ReaderBlock, above: Boolean): Int? {
+        val layout = (block as? ReaderBlock.ListItem)?.layout ?: return null
+        val ratio = if (above) layout.spaceAbove else layout.spaceBelow
+        return (ratio * BASE_TEXT_DP).toInt().coerceAtLeast(MIN_ENTRY_MARGIN_DP)
     }
 
     private fun desiredTopMarginDp(block: ReaderBlock, position: Int): Int = when (block) {
@@ -711,7 +846,7 @@ class NativeReaderAdapter(
             3 -> 20
             else -> 16
         }
-        is ReaderBlock.Paragraph -> 14
+        is ReaderBlock.Paragraph -> if (block.isFootnote) 6 else 14
         is ReaderBlock.ListItem -> {
             val prev = items.getOrNull(position - 1)
             if (prev is ReaderBlock.ListItem) 6 else 14
@@ -729,7 +864,11 @@ class NativeReaderAdapter(
             3 -> 10
             else -> 8
         }
-        is ReaderBlock.Paragraph -> 14
+        is ReaderBlock.Paragraph -> when {
+            block.isFootnote && next is ReaderBlock.Paragraph && next.isFootnote -> 6
+            block.isFootnote -> 12
+            else -> 14
+        }
         is ReaderBlock.ListItem -> if (next is ReaderBlock.ListItem) 6 else 14
         is ReaderBlock.ImageBlock -> 20
         is ReaderBlock.Quote, is ReaderBlock.Callout, is ReaderBlock.CodeBlock, is ReaderBlock.WebBlock -> 18
@@ -763,5 +902,8 @@ class NativeReaderAdapter(
         private const val TYPE_WEB = 8
         private const val TYPE_DIVIDER = 9
         private const val PAYLOAD_SPACING = "spacing"
+        private const val MAX_RENDERED_CHARS = 400_000
+        private const val BASE_TEXT_DP = 16
+        private const val MIN_ENTRY_MARGIN_DP = 3
     }
 }

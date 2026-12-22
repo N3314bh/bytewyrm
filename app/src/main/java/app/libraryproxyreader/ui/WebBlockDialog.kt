@@ -93,6 +93,15 @@ object WebBlockDialog {
                   background: $codeBgHex;
                   font-weight: 600;
                 }
+                body > img {
+                  max-width: 100%;
+                  height: auto;
+                  display: block;
+                  margin: 0 auto;
+                  padding: 8px;
+                  box-sizing: border-box;
+                  background: #fff;
+                }
                 svg {
                   max-width: 100%;
                   height: auto;

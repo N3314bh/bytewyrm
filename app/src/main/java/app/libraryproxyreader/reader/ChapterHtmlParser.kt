@@ -14,8 +14,18 @@ object ChapterHtmlParser {
     )
     private val SKIP_TAGS = setOf("script", "style", "noscript", "template")
     private val CALLOUT_CLASSES = listOf("note", "tip", "warning", "caution", "important", "sidebar", "admonition")
-    private val ID_ATTR_REGEX = Regex("""\bid\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))""", RegexOption.IGNORE_CASE)
+    private const val HIDDEN_MARKER_ATTR = "data-oreilly-marker=\"none\""
+    private val ENTRY_LAYOUT_REGEX = Regex("""data-oreilly-box="([^"]*)"""")
+    private val ID_ATTR_REGEX = Regex("""(?<![\w-])id\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))""", RegexOption.IGNORE_CASE)
+    private val ANCHOR_NAME_ATTR_REGEX = Regex("""<a\b[^>]*?(?<![\w-])name\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))""", RegexOption.IGNORE_CASE)
+    private val NAME_ATTR_REGEX = Regex("""(?<![\w-])name\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))""", RegexOption.IGNORE_CASE)
     private val CLASS_ATTR_REGEX = Regex("""\bclass\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))""", RegexOption.IGNORE_CASE)
+    private val ROLE_ATTR_REGEX = Regex("""\brole\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))""", RegexOption.IGNORE_CASE)
+    private val EPUB_TYPE_ATTR_REGEX = Regex("""\bepub:type\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))""", RegexOption.IGNORE_CASE)
+    private val DATA_TYPE_ATTR_REGEX = Regex("""\bdata-type\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))""", RegexOption.IGNORE_CASE)
+    private val FOOTNOTE_CLASS_TOKENS = setOf("footnote", "footnote-text", "footnotes", "endnote", "endnotes")
+    private val FOOTNOTE_TYPE_TOKENS = setOf("footnote", "footnotes", "endnote", "endnotes", "rearnote")
+    private val FOOTNOTE_ROLE_TOKENS = setOf("doc-footnote", "doc-endnote", "doc-endnotes")
     private val STYLE_ATTR_REGEX = Regex("""\bstyle\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))""", RegexOption.IGNORE_CASE)
     private val DATA_ALIGN_ATTR_REGEX = Regex("""\bdata-oreilly-align\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))""", RegexOption.IGNORE_CASE)
     private val ALIGN_ATTR_REGEX = Regex("""\balign\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))""", RegexOption.IGNORE_CASE)
@@ -27,6 +37,21 @@ object ChapterHtmlParser {
     private val DATA_ORIGINAL_ATTR_REGEX = Regex("""\bdata-original\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))""", RegexOption.IGNORE_CASE)
     private val ALT_ATTR_REGEX = Regex("""\balt\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))""", RegexOption.IGNORE_CASE)
     private val TAG_REGEX = Regex("""<[^>]*>""")
+    private val START_ATTR_REGEX = Regex("""(?<![\w-])start\s*=\s*["']?(-?\d+)""", RegexOption.IGNORE_CASE)
+    private val VALUE_ATTR_REGEX = Regex("""(?<![\w-])value\s*=\s*["']?(-?\d+)""", RegexOption.IGNORE_CASE)
+    private val MONOSPACE_TAG_REGEX = Regex("""<(/?)(?:code|kbd|samp)(?=[\s/>])[^>]*?(/?)>""", RegexOption.IGNORE_CASE)
+    private val BR_IN_PRE_REGEX = Regex("""<br\b[^>]*>(?:\r?\n)?""", RegexOption.IGNORE_CASE)
+    private val IMG_TAG_REGEX = Regex("""<img\b[^>]*>""", RegexOption.IGNORE_CASE)
+    private val FIGURE_CAPTION_REGEX = Regex("""<(figcaption|h6)\b[^>]*>([\s\S]*?)</\1\s*>""", RegexOption.IGNORE_CASE)
+    private val LIST_TAG_REGEX = Regex("""<(?:ul|ol)\b""", RegexOption.IGNORE_CASE)
+    private val NESTED_FIGURE_REGEX = Regex("""<figure\b""", RegexOption.IGNORE_CASE)
+    private val LEADING_HEADING_REGEX = Regex("""^\s*<h([1-6])\b[^>]*>([\s\S]*?)</h\1\s*>""", RegexOption.IGNORE_CASE)
+    private val ENTITY_REGEX = Regex("""&(#[xX][0-9a-fA-F]+|#\d+|[a-zA-Z]+);""")
+    private val NAMED_ENTITIES = mapOf(
+        "nbsp" to " ", "shy" to "\u00AD", "amp" to "&", "lt" to "<", "gt" to ">",
+        "quot" to "\"", "apos" to "'", "mdash" to "—", "ndash" to "–", "hellip" to "…",
+        "rsquo" to "’", "lsquo" to "‘", "rdquo" to "”", "ldquo" to "“"
+    )
     private val WHITESPACE_REGEX = Regex("""\s+""")
 
     fun cleanChapterTitle(raw: String): String {
@@ -90,7 +115,7 @@ object ChapterHtmlParser {
 
     private fun stripChapterPrefix(norm: String): String {
         return norm
-            .replace(Regex("""^(?:chapter|section|appendix|part)\s+[0-9ivx]+(?:\.[0-9]+)*\s*[:.\-–—]\s*"""), "")
+            .replace(Regex("""^(?:chapter|section|appendix|part)\s+[0-9ivx]+(?:\.[0-9]+)*(?:\s*[:.\-–—]\s*|\s+)"""), "")
             .replace(Regex("""^[0-9]+(?:\.[0-9]+)*\s*[:.\-–—]\s*"""), "")
             .trim()
     }
@@ -111,7 +136,8 @@ object ChapterHtmlParser {
         listOrdered: Boolean,
         listCounter: IntArray,
         stopTag: String? = null,
-        inheritedAlign: BlockTextAlign? = null
+        inheritedAlign: BlockTextAlign? = null,
+        inheritedFootnote: Boolean = false
     ) {
         val inlineBuf = StringBuilder()
 
@@ -121,7 +147,7 @@ object ChapterHtmlParser {
             if (hasVisibleText(content)) {
                 val anchors = pendingAnchors.toSet()
                 pendingAnchors.clear()
-                out.add(ReaderBlock.Paragraph(chapterUrl, content, anchors, inheritedAlign))
+                out.add(ReaderBlock.Paragraph(chapterUrl, content, anchors, inheritedAlign, inheritedFootnote))
             }
         }
 
@@ -164,6 +190,10 @@ object ChapterHtmlParser {
 
             val tagId = extractAttr(tag.raw, ID_ATTR_REGEX)
             if (tagId.isNotBlank()) pendingAnchors.add(tagId)
+            if (name == "a") {
+                val anchorName = extractAttr(tag.raw, NAME_ATTR_REGEX)
+                if (anchorName.isNotBlank()) pendingAnchors.add(anchorName)
+            }
 
             when {
                 name == "br" -> inlineBuf.append("<br>")
@@ -211,7 +241,7 @@ object ChapterHtmlParser {
                     if (resolved.isNotBlank() && !resolved.startsWith("data:image/svg")) {
                         val anchors = pendingAnchors.toSet()
                         pendingAnchors.clear()
-                        out.add(ReaderBlock.ImageBlock(chapterUrl, resolved, alt, "", anchors))
+                        out.add(imageBlock(chapterUrl, resolved, alt, anchors))
                     }
                 }
 
@@ -246,7 +276,8 @@ object ChapterHtmlParser {
                 name == "pre" -> {
                     flushInlineParagraph()
                     val inner = if (tag.selfClosing) "" else cursor.readInnerHtml(name)
-                    val codeText = decodeHtmlEntities(TAG_REGEX.replace(inner, "")).trimEnd('\n')
+                    val withBreaks = BR_IN_PRE_REGEX.replace(inner, "\n")
+                    val codeText = decodeHtmlEntities(TAG_REGEX.replace(withBreaks, "")).trimEnd('\n')
                     if (codeText.isNotBlank()) {
                         val lang = extractCodeLanguage(tag.raw, inner)
                         val anchors = pendingAnchors.toSet() + extractAllIds(inner)
@@ -258,18 +289,30 @@ object ChapterHtmlParser {
                 name == "blockquote" -> {
                     flushInlineParagraph()
                     val inner = if (tag.selfClosing) "" else cursor.readInnerHtml(name)
-                    val content = normalizeBlockTextHtml(inner)
-                    if (hasVisibleText(content)) {
-                        val anchors = pendingAnchors.toSet() + extractAllIds(inner)
-                        pendingAnchors.clear()
-                        out.add(
-                            ReaderBlock.Quote(
-                                chapterUrl,
-                                content,
-                                anchors,
-                                extractTextAlign(tag.raw, inheritedAlign)
-                            )
+                    val align = extractTextAlign(tag.raw, inheritedAlign)
+                    if (containsComplexElement(inner)) {
+                        val parsed = parseFragment(chapterUrl, inner, pendingAnchors.toSet(), listDepth, align)
+                        if (parsed.isEmpty()) {
+                            pendingAnchors.addAll(extractAllIds(inner))
+                        } else {
+                            pendingAnchors.clear()
+                        }
+                        out.addAll(
+                            parsed.map { block ->
+                                if (block is ReaderBlock.Paragraph) {
+                                    ReaderBlock.Quote(chapterUrl, block.html, block.anchorIds, block.textAlign)
+                                } else {
+                                    block
+                                }
+                            }
                         )
+                    } else {
+                        val content = normalizeBlockTextHtml(inner)
+                        if (hasVisibleText(content)) {
+                            val anchors = pendingAnchors.toSet() + extractAllIds(inner)
+                            pendingAnchors.clear()
+                            out.add(ReaderBlock.Quote(chapterUrl, content, anchors, align))
+                        }
                     }
                 }
 
@@ -277,8 +320,21 @@ object ChapterHtmlParser {
                     flushInlineParagraph()
                     val inner = if (tag.selfClosing) "" else cursor.readInnerHtml(name)
                     val anchors = pendingAnchors.toSet() + extractAllIds(inner)
-                    pendingAnchors.clear()
-                    handleParagraphContent(chapterUrl, inner, anchors, out, extractTextAlign(tag.raw, inheritedAlign))
+                    val beforeCount = out.size
+                    val isFootnote = inheritedFootnote || isFootnoteTag(tag.raw)
+                    handleParagraphContent(
+                        chapterUrl,
+                        inner,
+                        anchors,
+                        out,
+                        extractTextAlign(tag.raw, inheritedAlign),
+                        isFootnote = isFootnote
+                    )
+                    if (out.size > beforeCount) {
+                        pendingAnchors.clear()
+                    } else {
+                        pendingAnchors.addAll(anchors)
+                    }
                 }
 
                 name == "ul" || name == "ol" -> {
@@ -291,9 +347,10 @@ object ChapterHtmlParser {
                             pendingAnchors = pendingAnchors,
                             listDepth = listDepth + 1,
                             listOrdered = name == "ol",
-                            listCounter = intArrayOf(0),
+                            listCounter = intArrayOf(orderedListStart(tag.raw) - 1),
                             stopTag = name,
-                            inheritedAlign = extractTextAlign(tag.raw, inheritedAlign)
+                            inheritedAlign = extractTextAlign(tag.raw, inheritedAlign),
+                            inheritedFootnote = inheritedFootnote || isFootnoteTag(tag.raw)
                         )
                     }
                 }
@@ -303,18 +360,27 @@ object ChapterHtmlParser {
                     val inner = if (tag.selfClosing) "" else cursor.readInnerHtml(name)
                     val anchors = pendingAnchors.toSet() + extractAllIds(inner)
                     pendingAnchors.clear()
-                    listCounter[0] += 1
-                    val bullet = if (listOrdered) "${listCounter[0]}." else "•"
+                    val explicitValue = VALUE_ATTR_REGEX.find(tag.raw)?.groupValues?.get(1)?.toIntOrNull()
+                    listCounter[0] = explicitValue ?: (listCounter[0] + 1)
+                    val hidesMarker = tag.raw.contains(HIDDEN_MARKER_ATTR)
+                    val bullet = when {
+                        hidesMarker -> ""
+                        listOrdered -> "${listCounter[0]}."
+                        else -> "•"
+                    }
                     val indent = (listDepth - 1).coerceAtLeast(0)
-                    handleListItem(chapterUrl, bullet, indent, inner, anchors, out, extractTextAlign(tag.raw, inheritedAlign))
+                    val layout = EntryLayout.parse(extractAttr(tag.raw, ENTRY_LAYOUT_REGEX))
+                    handleListItem(chapterUrl, bullet, indent, inner, anchors, out, extractTextAlign(tag.raw, inheritedAlign), layout, hidesMarker)
                 }
 
                 name in listOf("div", "section", "article", "aside", "main", "header", "footer", "nav", "figcaption", "dl", "dt", "dd") -> {
                     val cls = extractAttr(tag.raw, CLASS_ATTR_REGEX).lowercase()
                     val containerAlign = extractTextAlign(tag.raw, inheritedAlign)
+                    val containerFootnote = inheritedFootnote || isFootnoteTag(tag.raw)
                     val matchedCallout = if (name == "aside" || name == "div") {
+                        val dataType = extractAttr(tag.raw, DATA_TYPE_ATTR_REGEX).lowercase()
                         CALLOUT_CLASSES.firstOrNull { c ->
-                            cls.split(WHITESPACE_REGEX).any { it == c || it.startsWith("$c-") }
+                            dataType == c || cls.split(WHITESPACE_REGEX).any { it == c || it.startsWith("$c-") }
                         }
                     } else null
 
@@ -325,14 +391,20 @@ object ChapterHtmlParser {
                             val nested = HtmlCursor(inner)
                             parseContainer(
                                 nested, chapterUrl, out, pendingAnchors, listDepth, listOrdered, listCounter,
-                                inheritedAlign = containerAlign
+                                inheritedAlign = containerAlign,
+                                inheritedFootnote = containerFootnote
                             )
                         } else {
-                            val content = normalizeBlockTextHtml(inner)
+                            val label = matchedCallout.replaceFirstChar { it.uppercase() }
+                            val text = stripRepeatedTitle(inner, label)
+                            val content = if (LIST_TAG_REGEX.containsMatchIn(text)) {
+                                flattenWithLists(chapterUrl, text, listDepth)
+                            } else {
+                                normalizeBlockTextHtml(text)
+                            }
                             if (hasVisibleText(content)) {
                                 val anchors = pendingAnchors.toSet() + extractAllIds(inner)
                                 pendingAnchors.clear()
-                                val label = matchedCallout.replaceFirstChar { it.uppercase() }
                                 out.add(ReaderBlock.Callout(chapterUrl, label, content, anchors, containerAlign))
                             }
                         }
@@ -341,7 +413,8 @@ object ChapterHtmlParser {
                         parseContainer(
                             cursor, chapterUrl, out, pendingAnchors, listDepth, listOrdered, listCounter,
                             stopTag = name,
-                            inheritedAlign = containerAlign
+                            inheritedAlign = containerAlign,
+                            inheritedFootnote = containerFootnote
                         )
                     }
                 }
@@ -363,47 +436,162 @@ object ChapterHtmlParser {
         out: MutableList<ReaderBlock>,
         inheritedAlign: BlockTextAlign? = null
     ) {
-        if (inner.contains("<table", true) || inner.contains("<svg", true) || inner.contains("<math", true)) {
-            val nested = HtmlCursor(inner)
-            val tempAnchors = anchors.toMutableSet()
-            parseContainer(nested, chapterUrl, out, tempAnchors, 0, false, intArrayOf(0), inheritedAlign = inheritedAlign)
-            return
-        }
-        val imgMatch = Regex("""<img\b[^>]*>""", RegexOption.IGNORE_CASE).find(inner)
-        if (imgMatch != null) {
-            val rawSrc = pickBestImageSource(imgMatch.value)
-            val resolved = resolveUrl(chapterUrl, rawSrc)
-            val alt = decodeHtmlEntities(extractAttr(imgMatch.value, ALT_ATTR_REGEX))
-            val capMatch = Regex("""<figcaption\b[^>]*>([\s\S]*?)</figcaption>""", RegexOption.IGNORE_CASE).find(inner)
-            val captionHtml = capMatch?.groupValues?.get(1)?.let { normalizeInlineHtml(it) }.orEmpty()
-            if (resolved.isNotBlank()) {
-                out.add(ReaderBlock.ImageBlock(chapterUrl, resolved, alt, captionHtml, anchors))
-                return
+        // Captions are <figcaption>, or <h6> in O'Reilly's HTMLBook markup.
+        val nested = nestedFigureRanges(inner)
+        val captionMatch = FIGURE_CAPTION_REGEX.findAll(inner)
+            .firstOrNull { match -> nested.none { match.range.first in it } }
+        val captionHtml = captionMatch?.let { normalizeInlineHtml(it.groupValues[2]) }.orEmpty()
+        val body = if (captionMatch != null) inner.removeRange(captionMatch.range) else inner
+        val blocks = parseFragment(chapterUrl, body, anchors, 0, inheritedAlign).toMutableList()
+
+        if (hasVisibleText(captionHtml)) {
+            // With sub-figures the outer caption describes the group, not one image.
+            val imageIndex = if (nested.isEmpty()) blocks.indexOfLast { it is ReaderBlock.ImageBlock } else -1
+            if (imageIndex >= 0) {
+                val image = blocks[imageIndex] as ReaderBlock.ImageBlock
+                blocks[imageIndex] = image.copy(captionHtml = captionHtml)
+            } else {
+                val textBefore = TAG_REGEX.replace(inner.substring(0, captionMatch!!.range.first), "")
+                val captionFirst = textBefore.isBlank() &&
+                    !containsComplexElement(inner.substring(0, captionMatch.range.first))
+                val caption = ReaderBlock.Paragraph(
+                    chapterUrl,
+                    captionHtml,
+                    if (blocks.isEmpty()) anchors else emptySet(),
+                    inheritedAlign
+                )
+                if (captionFirst && blocks.isNotEmpty()) {
+                    // Keep the figure's anchors on whatever now renders first.
+                    val first = blocks[0]
+                    blocks[0] = caption.copy(anchorIds = first.anchorIds)
+                    blocks.add(1, first)
+                } else {
+                    blocks.add(caption)
+                }
             }
         }
-        val nested = HtmlCursor(inner)
-        val tempAnchors = anchors.toMutableSet()
-        parseContainer(nested, chapterUrl, out, tempAnchors, 0, false, intArrayOf(0), inheritedAlign = inheritedAlign)
+        out.addAll(blocks)
     }
+
+    /** Parses a nested HTML fragment into its own block list; [anchors] land on the first block. */
+    private fun parseFragment(
+        chapterUrl: String,
+        html: String,
+        anchors: Set<String>,
+        listDepth: Int,
+        inheritedAlign: BlockTextAlign?
+    ): List<ReaderBlock> {
+        val blocks = mutableListOf<ReaderBlock>()
+        val pending = anchors.toMutableSet()
+        parseContainer(
+            HtmlCursor(html), chapterUrl, blocks, pending, listDepth, false, intArrayOf(0),
+            inheritedAlign = inheritedAlign
+        )
+        // Trailing anchors (an empty <span id> at the end) stay reachable on the last block.
+        if (pending.isNotEmpty() && blocks.isNotEmpty()) {
+            blocks[blocks.lastIndex] = withExtraAnchors(blocks.last(), pending)
+        }
+        return blocks
+    }
+
+    private fun withExtraAnchors(block: ReaderBlock, extra: Set<String>): ReaderBlock {
+        val ids = block.anchorIds + extra
+        return when (block) {
+            is ReaderBlock.ChapterMarker -> block.copy(anchorIds = ids)
+            is ReaderBlock.Heading -> block.copy(anchorIds = ids)
+            is ReaderBlock.Paragraph -> block.copy(anchorIds = ids)
+            is ReaderBlock.ListItem -> block.copy(anchorIds = ids)
+            is ReaderBlock.Quote -> block.copy(anchorIds = ids)
+            is ReaderBlock.CodeBlock -> block.copy(anchorIds = ids)
+            is ReaderBlock.Callout -> block.copy(anchorIds = ids)
+            is ReaderBlock.ImageBlock -> block.copy(anchorIds = ids)
+            is ReaderBlock.WebBlock -> block.copy(anchorIds = ids)
+            is ReaderBlock.Divider -> block.copy(anchorIds = ids)
+        }
+    }
+
+    private fun nestedFigureRanges(html: String): List<IntRange> =
+        NESTED_FIGURE_REGEX.findAll(html).map { match ->
+            val cursor = HtmlCursor(html)
+            cursor.pos = match.range.first
+            cursor.readTag()
+            cursor.readInnerHtml("figure")
+            match.range.first until cursor.pos
+        }.toList()
+
+    /** Drops a leading "Note"/"Tip" heading that only repeats the callout's label. */
+    private fun stripRepeatedTitle(inner: String, label: String): String {
+        val heading = LEADING_HEADING_REGEX.find(inner) ?: return inner
+        val title = decodeHtmlEntities(TAG_REGEX.replace(heading.groupValues[2], "")).trim()
+        return if (title.equals(label, ignoreCase = true)) inner.removeRange(heading.range) else inner
+    }
+
+    /** Callout text with its lists written out, so numbering survives inside one card. */
+    private fun flattenWithLists(chapterUrl: String, html: String, listDepth: Int): String {
+        val rows = parseFragment(chapterUrl, html, emptySet(), listDepth, null)
+        val result = StringBuilder()
+        rows.forEachIndexed { index, block ->
+            val row = when (block) {
+                is ReaderBlock.ListItem ->
+                    "\u00A0\u00A0\u00A0".repeat(block.indentLevel) + "${block.bullet} ${block.html}"
+                is ReaderBlock.Paragraph -> block.html
+                is ReaderBlock.Heading -> "<b>${block.html}</b>"
+                is ReaderBlock.Quote -> block.html
+                is ReaderBlock.Callout -> block.html
+                else -> return@forEachIndexed
+            }
+            if (result.isNotEmpty()) {
+                val tightList = block is ReaderBlock.ListItem && rows[index - 1] is ReaderBlock.ListItem
+                result.append(if (tightList) "<br>" else "<br><br>")
+            }
+            result.append(row)
+        }
+        return result.toString()
+    }
+
+    /** BitmapFactory can't decode SVG files, so they open in the on-demand WebView instead. */
+    private fun imageBlock(chapterUrl: String, url: String, alt: String, anchors: Set<String>): ReaderBlock {
+        val path = url.substringBefore('#').substringBefore('?')
+        if (!path.endsWith(".svg", ignoreCase = true)) {
+            return ReaderBlock.ImageBlock(chapterUrl, url, alt, "", anchors)
+        }
+        val html = "<img src=\"${escapeAttr(url)}\" alt=\"${escapeAttr(alt)}\"/>"
+        val label = alt.ifBlank { "Tap to view vector diagram" }
+        return ReaderBlock.WebBlock(chapterUrl, WebBlockKind.SVG, label, html, anchors)
+    }
+
+    private fun escapeAttr(value: String): String = value
+        .replace("&", "&amp;")
+        .replace("\"", "&quot;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+
+    private fun orderedListStart(tagRaw: String): Int =
+        START_ATTR_REGEX.find(tagRaw)?.groupValues?.get(1)?.toIntOrNull() ?: 1
 
     private fun handleParagraphContent(
         chapterUrl: String,
         inner: String,
         anchors: Set<String>,
         out: MutableList<ReaderBlock>,
-        textAlign: BlockTextAlign? = null
+        textAlign: BlockTextAlign? = null,
+        isFootnote: Boolean = false
     ) {
         if (inner.contains("<img", true) || inner.contains("<svg", true) ||
             inner.contains("<math", true) || inner.contains("<table", true)
         ) {
             val nested = HtmlCursor(inner)
             val tempAnchors = anchors.toMutableSet()
-            parseContainer(nested, chapterUrl, out, tempAnchors, 0, false, intArrayOf(0), inheritedAlign = textAlign)
+            parseContainer(
+                nested, chapterUrl, out, tempAnchors, 0, false, intArrayOf(0),
+                inheritedAlign = textAlign,
+                inheritedFootnote = isFootnote
+            )
             return
         }
         val content = normalizeInlineHtml(inner)
         if (hasVisibleText(content)) {
-            out.add(ReaderBlock.Paragraph(chapterUrl, content, anchors, textAlign))
+            out.add(ReaderBlock.Paragraph(chapterUrl, content, anchors, textAlign, isFootnote))
         }
     }
 
@@ -414,8 +602,15 @@ object ChapterHtmlParser {
         inner: String,
         anchors: Set<String>,
         out: MutableList<ReaderBlock>,
-        textAlign: BlockTextAlign? = null
+        textAlign: BlockTextAlign? = null,
+        layout: EntryLayout? = null,
+        hidesMarker: Boolean = false
     ) {
+        if (containsComplexElement(inner)) {
+            out.addAll(complexListItem(chapterUrl, bullet, indent, inner, anchors, textAlign, hidesMarker, layout))
+            return
+        }
+
         // Split off nested <ul>/<ol> if present so child items become indented ListItems.
         val nestedListIdx = Regex("""<(ul|ol)\b""", RegexOption.IGNORE_CASE).find(inner)?.range?.first
         val headHtml = if (nestedListIdx != null) inner.substring(0, nestedListIdx) else inner
@@ -423,13 +618,50 @@ object ChapterHtmlParser {
 
         val cleaned = normalizeBlockTextHtml(headHtml)
         if (hasVisibleText(cleaned)) {
-            out.add(ReaderBlock.ListItem(chapterUrl, bullet, indent, cleaned, anchors, textAlign))
+            out.add(ReaderBlock.ListItem(chapterUrl, bullet, indent, cleaned, anchors, textAlign, layout, hidesMarker))
         }
         if (tailHtml.isNotBlank()) {
             val nested = HtmlCursor(tailHtml)
             val tempAnchors = mutableSetOf<String>()
             parseContainer(nested, chapterUrl, out, tempAnchors, indent + 1, false, intArrayOf(0), inheritedAlign = textAlign)
         }
+    }
+
+    /**
+     * A list item with block content: text becomes list rows (only the first has the bullet),
+     * while code, tables and images keep their own block types.
+     */
+    private fun complexListItem(
+        chapterUrl: String,
+        bullet: String,
+        indent: Int,
+        inner: String,
+        anchors: Set<String>,
+        textAlign: BlockTextAlign?,
+        hidesMarker: Boolean,
+        layout: EntryLayout?
+    ): List<ReaderBlock> {
+        val parsed = parseFragment(chapterUrl, inner, anchors, indent + 1, textAlign)
+        val first = parsed.firstOrNull() ?: return parsed
+        val startsWithText = first is ReaderBlock.Paragraph || first is ReaderBlock.ListItem
+        var marker = if (startsWithText) bullet else ""
+        val blocks = parsed.map { block ->
+            if (block is ReaderBlock.Paragraph) {
+                val row = ReaderBlock.ListItem(
+                    chapterUrl, marker, indent, block.html, block.anchorIds, block.textAlign,
+                    layout = layout, hidesMarker = hidesMarker
+                )
+                marker = ""
+                row
+            } else {
+                block
+            }
+        }.toMutableList()
+        // The item starts with code/an image: give the bullet its own row above it.
+        if (!startsWithText && bullet.isNotEmpty()) {
+            blocks.add(0, ReaderBlock.ListItem(chapterUrl, bullet, indent, "", first.anchorIds, textAlign))
+        }
+        return blocks
     }
 
     private fun containsComplexElement(html: String): Boolean {
@@ -439,7 +671,10 @@ object ChapterHtmlParser {
     }
 
     private fun normalizeInlineHtml(raw: String): String {
-        val stripped = raw
+        val monospaced = MONOSPACE_TAG_REGEX.replace(raw) { m ->
+            if (m.groupValues[2] == "/") "" else "<${m.groupValues[1]}tt>"
+        }
+        val stripped = monospaced
             .replace(Regex("""<script\b[\s\S]*?</script>""", RegexOption.IGNORE_CASE), "")
             .replace(Regex("""<style\b[\s\S]*?</style>""", RegexOption.IGNORE_CASE), "")
             .replace(Regex("""[\r\n\t]+"""), " ")
@@ -545,11 +780,25 @@ object ChapterHtmlParser {
         return inherited
     }
 
+    private fun isFootnoteTag(tagRaw: String): Boolean {
+        val role = extractAttr(tagRaw, ROLE_ATTR_REGEX).lowercase().trim()
+        if (role in FOOTNOTE_ROLE_TOKENS) return true
+        val epubType = extractAttr(tagRaw, EPUB_TYPE_ATTR_REGEX).lowercase()
+        if (epubType.split(WHITESPACE_REGEX).any { it in FOOTNOTE_TYPE_TOKENS }) return true
+        val dataType = extractAttr(tagRaw, DATA_TYPE_ATTR_REGEX).lowercase()
+        if (dataType.split(WHITESPACE_REGEX).any { it in FOOTNOTE_TYPE_TOKENS }) return true
+        val cls = extractAttr(tagRaw, CLASS_ATTR_REGEX).lowercase()
+        return cls.split(WHITESPACE_REGEX).any { it in FOOTNOTE_CLASS_TOKENS }
+    }
+
     private fun extractAllIds(html: String): Set<String> {
-        return ID_ATTR_REGEX.findAll(html)
+        val ids = ID_ATTR_REGEX.findAll(html)
             .mapNotNull { m -> m.groupValues.drop(1).firstOrNull { it.isNotEmpty() } }
             .filter { it.isNotBlank() }
-            .toSet()
+        val anchorNames = ANCHOR_NAME_ATTR_REGEX.findAll(html)
+            .mapNotNull { m -> m.groupValues.drop(1).firstOrNull { it.isNotEmpty() } }
+            .filter { it.isNotBlank() }
+        return (ids + anchorNames).toSet()
     }
 
     fun resolveUrl(baseUrl: String, relative: String): String {
@@ -594,32 +843,16 @@ object ChapterHtmlParser {
 
     fun decodeHtmlEntities(input: String): String {
         if (!input.contains('&')) return input
-        return input
-            .replace("&nbsp;", " ")
-            .replace("&shy;", "\u00AD")
-            .replace("&amp;", "&")
-            .replace("&lt;", "<")
-            .replace("&gt;", ">")
-            .replace("&quot;", "\"")
-            .replace("&#39;", "'")
-            .replace("&apos;", "'")
-            .replace("&mdash;", "—")
-            .replace("&ndash;", "–")
-            .replace("&hellip;", "…")
-            .replace("&rsquo;", "’")
-            .replace("&lsquo;", "‘")
-            .replace("&rdquo;", "”")
-            .replace("&ldquo;", "“")
-            .let { s ->
-                Regex("""&#(\d+);""").replace(s) { m ->
-                    m.groupValues[1].toIntOrNull()?.toChar()?.toString() ?: m.value
-                }
+        return ENTITY_REGEX.replace(input) { m ->
+            val body = m.groupValues[1]
+            if (!body.startsWith("#")) {
+                NAMED_ENTITIES[body] ?: m.value
+            } else {
+                val isHex = body.length > 1 && (body[1] == 'x' || body[1] == 'X')
+                val code = if (isHex) body.substring(2).toIntOrNull(16) else body.substring(1).toIntOrNull()
+                if (code != null && Character.isValidCodePoint(code)) String(Character.toChars(code)) else m.value
             }
-            .let { s ->
-                Regex("""&#x([0-9a-fA-F]+);""").replace(s) { m ->
-                    m.groupValues[1].toIntOrNull(16)?.toChar()?.toString() ?: m.value
-                }
-            }
+        }
     }
 
     private data class HtmlTag(

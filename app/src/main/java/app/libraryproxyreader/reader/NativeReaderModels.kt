@@ -7,6 +7,40 @@ enum class BlockTextAlign {
     JUSTIFY
 }
 
+/** The publisher's layout for a list entry without a marker; sizes are multiples of body text. */
+data class EntryLayout(
+    val marginLeft: Float,
+    val textIndent: Float,
+    val fontScale: Float,
+    val spaceAbove: Float,
+    val spaceBelow: Float,
+    val isSans: Boolean,
+    val isBold: Boolean,
+    /** "#rrggbb", or blank for none. */
+    val background: String,
+    val textColor: String
+) {
+    companion object {
+        /** Reads the extraction script's "data-oreilly-box" value; null if malformed. */
+        fun parse(value: String): EntryLayout? {
+            val parts = value.split(',')
+            if (parts.size != 9) return null
+            val numbers = parts.take(5).map { it.toFloatOrNull() ?: return null }
+            return EntryLayout(
+                marginLeft = numbers[0].coerceIn(0f, 10f),
+                textIndent = numbers[1].coerceIn(-10f, 10f),
+                fontScale = numbers[2].coerceIn(0.6f, 2f),
+                spaceAbove = numbers[3].coerceIn(0f, 4f),
+                spaceBelow = numbers[4].coerceIn(0f, 4f),
+                isSans = parts[5] == "1",
+                isBold = parts[6] == "1",
+                background = parts[7],
+                textColor = parts[8]
+            )
+        }
+    }
+}
+
 sealed class ReaderBlock {
     abstract val chapterUrl: String
     abstract val anchorIds: Set<String>
@@ -29,7 +63,8 @@ sealed class ReaderBlock {
         override val chapterUrl: String,
         val html: String,
         override val anchorIds: Set<String> = emptySet(),
-        val textAlign: BlockTextAlign? = null
+        val textAlign: BlockTextAlign? = null,
+        val isFootnote: Boolean = false
     ) : ReaderBlock()
 
     data class ListItem(
@@ -38,7 +73,10 @@ sealed class ReaderBlock {
         val indentLevel: Int,
         val html: String,
         override val anchorIds: Set<String> = emptySet(),
-        val textAlign: BlockTextAlign? = null
+        val textAlign: BlockTextAlign? = null,
+        val layout: EntryLayout? = null,
+        /** The publisher shows no marker: no marker column, unlike a continuation row. */
+        val hidesMarker: Boolean = false
     ) : ReaderBlock()
 
     data class Quote(
