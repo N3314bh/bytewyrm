@@ -18,6 +18,7 @@ class ReaderBridge(
     private val onBookTocFailed: (bookKey: String) -> Unit = {},
     private val onBookStartUrl: (url: String, pageUrl: String) -> Unit = { _, _ -> },
     private val onBookTitleResolved: (bookKey: String, title: String) -> Unit = { _, _ -> },
+    private val onPageStylesCaptured: (json: String) -> Unit = {},
     private val onChapterFetched: (json: String) -> Unit = {}
 ) {
     @JavascriptInterface
@@ -98,5 +99,10 @@ class ReaderBridge(
     @JavascriptInterface
     fun reportBookTitle(bookKey: String, title: String) {
         onBookTitleResolved(bookKey, title)
+    }
+
+    @JavascriptInterface
+    fun reportPageStyles(json: String) {
+        onPageStylesCaptured(json)
     }
 }

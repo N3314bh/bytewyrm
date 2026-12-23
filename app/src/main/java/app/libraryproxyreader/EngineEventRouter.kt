@@ -61,6 +61,9 @@ class EngineEventRouter(
 
     // region JS bridge
 
+    private val isDebuggable: Boolean
+        get() = (activity.applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0
+
     private fun createBridge() = ReaderBridge(
         onScrollProgressChanged = { url, percent -> onUi { onWebScrollProgress(url, percent) } },
         onSessionMaybeExpired = { onUi { auth.onSessionMaybeExpired() } },
@@ -84,7 +87,12 @@ class EngineEventRouter(
                 }
             }
         },
-        onChapterFetched = { json -> onUi { reader.onChapterFetched(json) } }
+        onChapterFetched = { json -> onUi { reader.onChapterFetched(json) } },
+        onPageStylesCaptured = { json ->
+            if (isDebuggable && json.length <= MAX_CAPTURED_STYLE_CHARS) {
+                onUi { reader.onPageStylesCaptured(json) }
+            }
+        }
     )
 
     /** Scroll progress reported by the page itself; only meaningful while the WebView is visible. */
@@ -203,6 +211,9 @@ class EngineEventRouter(
                 !ReaderSessionController.isBookOverviewUrl(url)
             if (looksLikeChapter) {
                 view?.evaluateJavascript(ReaderScriptInjector.buildExtractChapterScript(), null)
+                if (isDebuggable && reader.needsStyleCapture(url)) {
+                    view?.evaluateJavascript(ReaderScriptInjector.buildCapturePageStylesScript(), null)
+                }
             }
         }
 
@@ -340,6 +351,9 @@ class EngineEventRouter(
         }
         page.isChapter -> {
             view?.evaluateJavascript(ReaderScriptInjector.buildExtractChapterScript(), null)
+            if (isDebuggable && reader.needsStyleCapture(page.url)) {
+                view?.evaluateJavascript(ReaderScriptInjector.buildCapturePageStylesScript(), null)
+            }
             false
         }
         engine.activePurpose == HiddenLoadPurpose.DISPLAY -> handleDisplayLoadMissedChapter(page)
@@ -385,4 +399,8 @@ class EngineEventRouter(
     }
 
     // endregion
+
+    companion object {
+        private const val MAX_CAPTURED_STYLE_CHARS = 2_000_000
+    }
 }

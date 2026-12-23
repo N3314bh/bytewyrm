@@ -509,7 +509,7 @@ class MainActivity : AppCompatActivity(), AppNavigator {
     }
 
     private fun showMoreDialog() {
-        val options = arrayOf(
+        val optionsList = mutableListOf(
             getString(R.string.action_bookmarks),
             getString(R.string.action_history),
             getString(if (chrome.isFullscreen) R.string.action_exit_fullscreen else R.string.action_fullscreen),
@@ -518,6 +518,12 @@ class MainActivity : AppCompatActivity(), AppNavigator {
             getString(R.string.action_open_external),
             getString(R.string.action_settings)
         )
+        val isDebuggable = (applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0
+        val showOriginalDebug = isDebuggable && state.uiMode == UiMode.READER
+        if (showOriginalDebug) {
+            optionsList.add("View original layout (debug)")
+        }
+        val options = optionsList.toTypedArray()
         MaterialAlertDialogBuilder(this)
             .setTitle(R.string.app_name)
             .setItems(options) { _, which ->
@@ -533,6 +539,7 @@ class MainActivity : AppCompatActivity(), AppNavigator {
                     }
                     5 -> if (auth.requireAuthenticated()) openCurrentInExternalBrowser()
                     6 -> openSettings()
+                    7 -> if (showOriginalDebug) reader.showOriginalLayoutDebug()
                 }
             }
             .show()

@@ -95,6 +95,14 @@ class ReaderController(
 
     // Loading / scrolling state
     private val preloadQueue = ArrayDeque<String>()
+    private val chapterStyles = object : LinkedHashMap<String, CapturedPageStyle>(8, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, CapturedPageStyle>?): Boolean =
+            size > MAX_CACHED_STYLE_CHAPTERS
+    }
+    private val bookStyles = object : LinkedHashMap<String, CapturedPageStyle>(4, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, CapturedPageStyle>?): Boolean =
+            size > MAX_CACHED_STYLE_BOOKS
+    }
     // Raw-file chapter fetching (see FastChapterFetch).
     private val fastFetch = FastChapterFetch()
     /** The last chapter loaded by navigation: what a fetched copy is checked against. */
@@ -146,6 +154,8 @@ class ReaderController(
         flushProgress()
         parseExecutor.shutdownNow()
         handler.removeCallbacksAndMessages(null)
+        chapterStyles.clear()
+        bookStyles.clear()
     }
 
     // region Setup
@@ -1244,6 +1254,65 @@ class ReaderController(
         openChapter(key, fragment = null)
     }
 
+    /** Debug only: one complete style capture per book is enough. */
+    fun needsStyleCapture(url: String): Boolean {
+        val style = bookStyles[ReaderSessionController.bookIdentity(url)]
+        return style == null || !style.contentFound || style.timedOut
+    }
+
+    /** Stores captured publisher CSS for the debug "View original layout" prototype. */
+    fun onPageStylesCaptured(rawJson: String) {
+        runCatching {
+            val style = CapturedPageStyle.parse(rawJson)
+            if (style.url.isBlank() ||
+                !UrlUtils.isOreillyHost(UrlUtils.hostOf(style.url)) ||
+                !style.url.contains("/library/view/", ignoreCase = true)
+            ) {
+                return
+            }
+            val chKey = ReaderSessionController.canonicalChapterKey(style.url)
+            val bookId = ReaderSessionController.bookIdentity(style.url)
+            if (bookId.isBlank() || chKey.isBlank()) return
+
+            val existingCh = chapterStyles[chKey]
+            val isBetterForCh = existingCh == null ||
+                (style.contentFound && !existingCh.contentFound) ||
+                (style.contentFound == existingCh.contentFound && style.sheets.isNotEmpty())
+            if (isBetterForCh) {
+                chapterStyles[chKey] = style
+            }
+
+            val existingBook = bookStyles[bookId]
+            val isBetterForBook = existingBook == null ||
+                (style.contentFound && !existingBook.contentFound) ||
+                (style.contentFound == existingBook.contentFound &&
+                    ((existingBook.timedOut && !style.timedOut) ||
+                        (existingBook.timedOut == style.timedOut && style.sheets.size >= existingBook.sheets.size)))
+            if (isBetterForBook) {
+                bookStyles[bookId] = style
+            }
+
+            Log.d(
+                HiddenEngine.TAG,
+                "pageStylesCaptured ch=$chKey found=${style.contentFound} timedOut=${style.timedOut} readable=${style.readableCount} blocked=${style.blockedCount} chars=${style.cssBytes} waitMs=${style.waitMs}"
+            )
+        }.onFailure { Log.w(HiddenEngine.TAG, "Failed to parse captured page styles", it) }
+    }
+
+    /** Opens the current cached chapter in the debug-only static WebView modal. */
+    fun showOriginalLayoutDebug() {
+        val key = normalizeCacheKey(state.currentUrl)
+        val cached = chapterCache[key]
+        if (cached == null) {
+            Toast.makeText(activity, "Current chapter is not cached yet", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val chKey = ReaderSessionController.canonicalChapterKey(cached.url)
+        val bookId = ReaderSessionController.bookIdentity(cached.url)
+        val style = chapterStyles[chKey] ?: bookStyles[bookId]
+        OriginalLayoutDialog.show(activity, cached, style)
+    }
+
     // endregion
 
     // region Nav bar & progress
@@ -1392,5 +1461,7 @@ class ReaderController(
         private const val TOC_REQUEST_TIMEOUT_MS = 8_000L
         private const val FAST_FETCH_TIMEOUT_MS = 4_000L
         private const val VERIFY_RETRY_DELAY_MS = 2_000L
+        private const val MAX_CACHED_STYLE_CHAPTERS = 8
+        private const val MAX_CACHED_STYLE_BOOKS = 4
     }
 }

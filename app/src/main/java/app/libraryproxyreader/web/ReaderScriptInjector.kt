@@ -577,6 +577,154 @@ object ReaderScriptInjector {
     """.trimIndent()
 
     /**
+     * Captures readable CSS rules and cross-origin stylesheet hrefs from the live page
+     * (without issuing extra fetches) for the debug "View original layout" static WebView.
+     */
+    fun buildCapturePageStylesScript(): String = """
+        (function() {
+            var startedAt = Date.now();
+            var url = window.location.href.split('#')[0];
+            if (window.__oreillyStylesCapturedUrl === url) return;
+            // Claimed up front: this runs at commit and again at page finish.
+            window.__oreillyStylesCapturedUrl = url;
+            var done = false;
+
+            function absUrl(raw, base) {
+                if (!raw) return raw;
+                var trimmed = String(raw).trim();
+                if (!trimmed || /^(data:|blob:|about:|#|https?:\/\/)/i.test(trimmed)) return trimmed;
+                try { return new URL(trimmed, base || window.location.href).href; } catch (e) { return trimmed; }
+            }
+
+            function rewriteCssUrls(cssText, baseHref) {
+                if (!cssText || !baseHref) return cssText || '';
+                return cssText.replace(/url\(\s*(["']?)([^"')]+)\1\s*\)/gi, function(m, q, path) {
+                    var abs = absUrl(path, baseHref);
+                    return 'url(' + q + abs + q + ')';
+                });
+            }
+
+            function allLinksLoaded() {
+                var links = document.querySelectorAll('link[rel~="stylesheet" i][href]');
+                for (var i = 0; i < links.length; i++) {
+                    if (!links[i].sheet) return false;
+                }
+                return true;
+            }
+
+            function findContentEl() {
+                return document.querySelector('#sbo-rt-content') || document.querySelector('.sbo-rt-content');
+            }
+
+            function isReady() {
+                var contentEl = findContentEl();
+                var hasContent = !!(contentEl && (contentEl.innerHTML || '').trim().length >= 30);
+                return hasContent && allLinksLoaded();
+            }
+
+            function capture(timedOut) {
+                if (done) return;
+                done = true;
+                var orderedSheets = [];
+                var seenHrefs = {};
+                var readableCount = 0;
+                var blockedCount = 0;
+                var totalChars = 0;
+                var sheets = document.styleSheets || [];
+
+                for (var i = 0; i < sheets.length; i++) {
+                    var s = sheets[i];
+                    if (s.disabled) continue;
+                    var href = s.href || '';
+                    var media = '';
+                    try { media = (s.media && s.media.mediaText) ? String(s.media.mediaText).trim() : ''; } catch (e) {}
+                    if (media === 'all') media = '';
+                    try {
+                        var rules = s.cssRules;
+                        if (rules && rules.length > 0) {
+                            readableCount++;
+                            var block = [];
+                            for (var r = 0; r < rules.length; r++) {
+                                block.push(rewriteCssUrls(rules[r].cssText || '', href || url));
+                            }
+                            var cssText = block.join('\n');
+                            totalChars += cssText.length;
+                            orderedSheets.push({
+                                kind: 'inline',
+                                css: cssText,
+                                media: media
+                            });
+                        }
+                    } catch (e) {
+                        blockedCount++;
+                        if (href && !seenHrefs[href]) {
+                            seenHrefs[href] = true;
+                            orderedSheets.push({
+                                kind: 'link',
+                                href: href,
+                                media: media
+                            });
+                        }
+                    }
+                }
+
+                var contentEl = findContentEl();
+                var contentFound = !!(contentEl && (contentEl.innerHTML || '').trim().length >= 30);
+                var contentId = contentEl ? (contentEl.id || '') : '';
+                var contentClass = contentEl ? (contentEl.className || '') : '';
+                var ancestors = [];
+                if (contentEl && contentEl.parentElement) {
+                    var cur = contentEl.parentElement;
+                    while (cur && cur.tagName && cur.tagName.toLowerCase() !== 'body' && cur.tagName.toLowerCase() !== 'html' && ancestors.length < 8) {
+                        ancestors.unshift({
+                            tag: cur.tagName.toLowerCase(),
+                            id: cur.id || '',
+                            cls: (typeof cur.className === 'string' ? cur.className : '')
+                        });
+                        cur = cur.parentElement;
+                    }
+                }
+
+                var rootFs = '';
+                try { rootFs = window.getComputedStyle(document.documentElement).fontSize || ''; } catch (e) {}
+                var payload = {
+                    url: url,
+                    sheets: orderedSheets,
+                    readableCount: readableCount,
+                    blockedCount: blockedCount,
+                    waitMs: Date.now() - startedAt,
+                    cssBytes: totalChars,
+                    contentFound: contentFound,
+                    timedOut: !!timedOut,
+                    rootFontSize: rootFs,
+                    contentId: contentId,
+                    contentClass: (typeof contentClass === 'string' ? contentClass : ''),
+                    htmlClass: document.documentElement ? (document.documentElement.className || '') : '',
+                    bodyClass: document.body ? (document.body.className || '') : '',
+                    ancestors: ancestors
+                };
+                if (window.ReaderBridge && window.ReaderBridge.reportPageStyles) {
+                    window.ReaderBridge.reportPageStyles(JSON.stringify(payload));
+                }
+            }
+
+            if (isReady()) {
+                capture(false);
+                return;
+            }
+            var timer = setInterval(function() {
+                if (isReady()) {
+                    clearInterval(timer);
+                    capture(false);
+                } else if ((Date.now() - startedAt) >= 1500) {
+                    clearInterval(timer);
+                    capture(true);
+                }
+            }, 100);
+        })();
+    """.trimIndent()
+
+    /**
      * Captures clean chapter content using a MutationObserver (extracts the exact millisecond
      * #sbo-rt-content renders, with no 400ms polling delay), strips <script>/inline event
      * handlers for safety, and collects real Prev/Next URLs and TOC links.
