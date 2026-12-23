@@ -10,6 +10,16 @@ import java.net.URLEncoder
 
 object ReaderScriptInjector {
 
+    /**
+     * How long to wait for a page to render. A preload (15 s timeout) can be upgraded to a
+     * visible load (30 s more), so the chapter script must outlive both.
+     */
+    private const val EXTRACT_TIMEOUT_MS = 45_000
+    private const val START_URL_TIMEOUT_MS = 20_000
+    private const val NAV_LINK_WAIT_MS = 500
+    private const val STYLE_WAIT_MS = 1_000
+    private const val NO_NAV_LINK_WAIT_MS = 1_500
+
     fun buildApplyStyleScript(prefs: ReaderPreferences, isNightUi: Boolean = false): String {
         val css = buildReaderCss(prefs, isNightUi)
         val escapedCss = JSONObject.quote(css)
@@ -299,7 +309,7 @@ object ReaderScriptInjector {
             var match = window.location.pathname.match(/^(\/library\/view\/[^\/]+\/[^\/]+\/)/i);
             if (!match) {
                 if (window.ReaderBridge && window.ReaderBridge.reportBookStartUrl) {
-                    window.ReaderBridge.reportBookStartUrl('');
+                    window.ReaderBridge.reportBookStartUrl('', currentKey);
                 }
                 return;
             }
@@ -347,7 +357,7 @@ object ReaderScriptInjector {
                 done = true;
                 cleanup();
                 if (window.ReaderBridge && window.ReaderBridge.reportBookStartUrl) {
-                    window.ReaderBridge.reportBookStartUrl(href);
+                    window.ReaderBridge.reportBookStartUrl(href, currentKey);
                 }
                 return true;
             }
@@ -369,11 +379,125 @@ object ReaderScriptInjector {
                     done = true;
                     cleanup();
                     if (window.ReaderBridge && window.ReaderBridge.reportBookStartUrl) {
-                        window.ReaderBridge.reportBookStartUrl('');
+                        window.ReaderBridge.reportBookStartUrl('', currentKey);
                     }
                 }
-            }, 6000);
+            }, $START_URL_TIMEOUT_MS);
         })();
+    """.trimIndent()
+
+    /**
+     * Shared JS helper that defines `__flattenToc(data, origin, bookPrefix)` to flatten O'Reilly
+     * /table-of-contents/ nodes into `{url, file, title, duration, depth}` entries.
+     * Uses explicit function parameters (no `var` shadowing of outer `bookPrefix` / `target`),
+     * splits `#fragment` before `?query`, handles `reference_id`, `ourn`, and fallback
+     * `web_url`/`href`/`url` fields, and preserves fragments across nested structures.
+     */
+    private fun buildTocFlattenerJs(): String = """
+        function __flattenToc(data, origin, bookPrefix) {
+            var items = [];
+            var seenUrls = {};
+
+            function splitFrag(s) {
+                var raw = String(s || '');
+                var hashIdx = raw.indexOf('#');
+                var filePart = hashIdx !== -1 ? raw.substring(0, hashIdx) : raw;
+                var fragPart = hashIdx !== -1 ? raw.substring(hashIdx + 1) : '';
+                return {
+                    file: filePart.split('?')[0],
+                    fragment: fragPart
+                };
+            }
+
+            function extractTarget(node) {
+                var refId = String(node.reference_id || '');
+                var ourn = String(node.ourn || '');
+                var rawHref = String(node.web_url || node.href || node.url || '');
+                var file = '';
+                var fragment = '';
+
+                if (refId.indexOf('-/') !== -1) {
+                    var refParts = splitFrag(refId.split('-/')[1]);
+                    file = refParts.file;
+                    fragment = refParts.fragment;
+                }
+                if (ourn.indexOf(':chapter:') !== -1) {
+                    var ournParts = splitFrag(ourn.split(':chapter:')[1]);
+                    if (!file) file = ournParts.file;
+                    if (!fragment && ournParts.fragment) fragment = ournParts.fragment;
+                }
+
+                if (!file && rawHref) {
+                    try {
+                        var hrefPath = rawHref;
+                        var hash = '';
+                        if (/^https?:\/\//i.test(rawHref) || rawHref.charAt(0) === '/') {
+                            var u = new URL(rawHref, origin);
+                            hrefPath = u.pathname || '';
+                            hash = (u.hash || '').replace(/^#+/, '');
+                        } else {
+                            var hp = splitFrag(rawHref);
+                            hrefPath = hp.file;
+                            hash = hp.fragment;
+                        }
+                        var lowerPath = hrefPath.toLowerCase();
+                        var lowerPrefix = bookPrefix.toLowerCase();
+                        if (lowerPath.indexOf(lowerPrefix) === 0) {
+                            file = hrefPath.substring(bookPrefix.length);
+                        } else {
+                            var lpMatch = hrefPath.match(/^\/library\/view\/[^\/]+\/[^\/]+\/(.+)$/i);
+                            if (lpMatch) {
+                                file = lpMatch[1];
+                            } else if (hrefPath.charAt(0) !== '/') {
+                                file = hrefPath;
+                            }
+                        }
+                        if (!fragment && hash) fragment = hash;
+                    } catch (e) {}
+                }
+
+                if (!fragment && rawHref.indexOf('#') !== -1) {
+                    fragment = rawHref.substring(rawHref.indexOf('#') + 1);
+                }
+                if (!fragment && node.fragment) {
+                    fragment = String(node.fragment).replace(/^#+/, '');
+                }
+
+                file = String(file || '').replace(/^\.\//, '').replace(/^\/+/, '').split('#')[0].split('?')[0];
+                if (!file || /^\/?api\//i.test(file)) return null;
+                return { file: file, fragment: fragment };
+            }
+
+            function walk(nodes, depth) {
+                if (!Array.isArray(nodes) || depth > 8) return;
+                for (var i = 0; i < nodes.length; i++) {
+                    var node = nodes[i];
+                    if (!node) continue;
+                    var entry = extractTarget(node);
+                    if (entry) {
+                        var fullUrl = origin + bookPrefix + entry.file + (entry.fragment ? '#' + entry.fragment : '');
+                        if (!seenUrls[fullUrl]) {
+                            seenUrls[fullUrl] = true;
+                            items.push({
+                                url: fullUrl,
+                                file: entry.file,
+                                title: String(node.title || entry.file).trim(),
+                                duration: Math.max(0, Number(node.duration) || 0),
+                                depth: depth
+                            });
+                        }
+                        if (Array.isArray(node.children) && node.children.length > 0) {
+                            walk(node.children, depth + 1);
+                        }
+                    } else if (Array.isArray(node.children) && node.children.length > 0) {
+                        walk(node.children, depth);
+                    }
+                }
+            }
+
+            walk(data, 0);
+            return items;
+        }
     """.trimIndent()
 
     /**
@@ -389,64 +513,11 @@ object ReaderScriptInjector {
             function handleTocPayload(reqUrl, data) {
                 try {
                     if (!Array.isArray(data) || data.length === 0) return;
-                    var pathMatch = window.location.pathname.match(/^(\/library\/view\/[^\/]+\/[^\/]+\/)/);
-                    var bookPrefix = pathMatch ? pathMatch[1] : '';
-                    if (!bookPrefix) {
-                        var isbnMatch = String(reqUrl || '').match(/urn:orm:book:([^\/]+)/i);
-                        if (!isbnMatch) return;
-                    }
-                    var items = [];
-                    var seenUrls = {};
-                    function flattenNodes(nodes, depth) {
-                        if (!Array.isArray(nodes) || depth > 4) return;
-                        for (var i = 0; i < nodes.length; i++) {
-                            var node = nodes[i];
-                            if (!node) continue;
-                            var refId = String(node.reference_id || '');
-                            var ourn = String(node.ourn || '');
-                            var rawHref = String(node.href || node.url || '');
-                            var file = '';
-                            var fragment = '';
-                            if (refId.indexOf('-/') !== -1) {
-                                var refPart = refId.split('-/')[1];
-                                var refHash = refPart.indexOf('#');
-                                if (refHash !== -1) {
-                                    file = refPart.substring(0, refHash);
-                                    fragment = refPart.substring(refHash + 1);
-                                } else {
-                                    file = refPart;
-                                }
-                            } else if (ourn.indexOf(':chapter:') !== -1) {
-                                file = ourn.split(':chapter:')[1];
-                            }
-                            if (!fragment && rawHref.indexOf('#') !== -1) {
-                                fragment = rawHref.substring(rawHref.indexOf('#') + 1);
-                            }
-                            if (!fragment && node.fragment) {
-                                fragment = String(node.fragment).replace(/^#+/, '');
-                            }
-                            file = file.replace(/^\/+/, '').split('#')[0];
-                            if (file) {
-                                var fullUrl = window.location.origin + bookPrefix + file + (fragment ? '#' + fragment : '');
-                                if (!seenUrls[fullUrl]) {
-                                    seenUrls[fullUrl] = true;
-                                    items.push({
-                                        url: fullUrl,
-                                        file: file,
-                                        title: String(node.title || file).trim(),
-                                        duration: Math.max(0, Number(node.duration) || 0),
-                                        depth: depth
-                                    });
-                                }
-                                if (Array.isArray(node.children) && node.children.length > 0) {
-                                    flattenNodes(node.children, depth + 1);
-                                }
-                            } else if (Array.isArray(node.children) && node.children.length > 0) {
-                                flattenNodes(node.children, depth);
-                            }
-                        }
-                    }
-                    flattenNodes(data, 0);
+                    var pathMatch = window.location.pathname.match(/^(\/library\/view\/[^\/]+\/[^\/]+)(?:\/|$)/i);
+                    var bookPrefix = pathMatch ? (pathMatch[1] + '/') : '';
+                    if (!bookPrefix) return;
+                    ${buildTocFlattenerJs()}
+                    var items = __flattenToc(data, window.location.origin, bookPrefix);
                     if (items.length > 0 && window.ReaderBridge && window.ReaderBridge.reportBookToc) {
                         window.ReaderBridge.reportBookToc(JSON.stringify({
                             bookKey: bookPrefix.toLowerCase(),
@@ -506,11 +577,13 @@ object ReaderScriptInjector {
     """.trimIndent()
 
     /**
-     * Extracts clean chapter content using a MutationObserver (extracts the exact millisecond
+     * Captures clean chapter content using a MutationObserver (extracts the exact millisecond
      * #sbo-rt-content renders, with no 400ms polling delay), strips <script>/inline event
      * handlers for safety, and collects real Prev/Next URLs and TOC links.
      */
-    fun buildExtractChapterScript(): String = """
+    fun buildExtractChapterScript(): String {
+        val sanitizerJs = buildSanitizerJs()
+        return """
         (function() {
             var currentKey = window.location.href.split('#')[0];
             if (window.__oreillyExtractingUrl === currentKey) return;
@@ -519,6 +592,12 @@ object ReaderScriptInjector {
             var done = false;
             var observer = null;
             var timeoutId = null;
+            var navWaitId = null;
+            var navWaitOver = false;
+            var navWaitMs = 0;
+            var styleWaitId = null;
+            var styleWaitOver = false;
+            var stylePollId = null;
 
             function cleanup() {
                 if (observer) {
@@ -529,64 +608,21 @@ object ReaderScriptInjector {
                     clearTimeout(timeoutId);
                     timeoutId = null;
                 }
-            }
-
-            function normalizeAlign(raw) {
-                if (!raw) return '';
-                var v = String(raw).toLowerCase().trim();
-                if (v === 'center' || v === '-webkit-center' || v === '-moz-center') return 'center';
-                if (v === 'right' || v === 'end' || v === '-webkit-right') return 'right';
-                if (v === 'left' || v === 'start' || v === '-webkit-left') return 'left';
-                if (v === 'justify' || v === 'justify-all') return 'justify';
-                return '';
-            }
-
-            function stampComputedAlignment(origRoot, cloneRoot) {
-                if (typeof window.getComputedStyle !== 'function') return;
-                // Cover every container tag that ChapterHtmlParser.extractTextAlign() inspects so
-                // alignment resets (e.g. centered div > left ul > li) are always preserved and
-                // false class/align attribute heuristics cannot override computed CSS.
-                var selector = 'h1,h2,h3,h4,h5,h6,p,blockquote,li,div,figure,figcaption,dt,dd,dl,ul,ol,section,aside,article,main,header,footer,nav';
-                var origNodes = origRoot.querySelectorAll(selector);
-                var cloneNodes = cloneRoot.querySelectorAll(selector);
-                var count = Math.min(origNodes.length, cloneNodes.length);
-                for (var i = 0; i < count; i++) {
-                    var align = normalizeAlign(window.getComputedStyle(origNodes[i]).textAlign);
-                    if (align) {
-                        cloneNodes[i].setAttribute('data-oreilly-align', align);
-                    }
+                if (navWaitId) {
+                    clearTimeout(navWaitId);
+                    navWaitId = null;
+                }
+                if (styleWaitId) {
+                    clearTimeout(styleWaitId);
+                    styleWaitId = null;
+                }
+                if (stylePollId) {
+                    clearTimeout(stylePollId);
+                    stylePollId = null;
                 }
             }
 
-            function sanitizeContent(contentEl) {
-                var clone = contentEl.cloneNode(true);
-                try {
-                    stampComputedAlignment(contentEl, clone);
-                } catch (e) {
-                    if (typeof console !== 'undefined' && console.warn) {
-                        console.warn('stampComputedAlignment failed', e);
-                    }
-                }
-                var bad = clone.querySelectorAll('script, iframe, object, embed');
-                for (var i = 0; i < bad.length; i++) {
-                    if (bad[i].parentNode) bad[i].parentNode.removeChild(bad[i]);
-                }
-                var all = clone.querySelectorAll('*');
-                for (var j = 0; j < all.length; j++) {
-                    var attrs = all[j].attributes;
-                    if (!attrs) continue;
-                    for (var k = attrs.length - 1; k >= 0; k--) {
-                        var name = (attrs[k].name || '').toLowerCase();
-                        if (name.indexOf('on') === 0) {
-                            all[j].removeAttribute(attrs[k].name);
-                        } else if ((name === 'href' || name === 'src') &&
-                            /^\s*javascript:/i.test(attrs[k].value || '')) {
-                            all[j].removeAttribute(attrs[k].name);
-                        }
-                    }
-                }
-                return clone.innerHTML;
-            }
+            $sanitizerJs
 
             function absUrl(href) {
                 if (!href) return '';
@@ -596,14 +632,48 @@ object ReaderScriptInjector {
             function tryExtract() {
                 if (done) return true;
                 var contentEl = document.querySelector('#sbo-rt-content') || document.querySelector('.sbo-rt-content');
-                if (!contentEl || (contentEl.innerHTML || '').trim().length < 30) {
+                // While waiting for links the text is already known to be there.
+                if (!contentEl || (!navWaitId && (contentEl.innerHTML || '').trim().length < 30)) {
+                    return false;
+                }
+                var prevEl = document.querySelector('[class*="_prevContainer_"] a, a[rel="prev"], .t-prev-chapter, .prev-chapter a');
+                var nextEl = document.querySelector('[class*="_nextContainer_"] a, a[rel="next"], .t-next-chapter, .next-chapter a');
+
+                // The Prev/Next links can render after the text. They render together, so one alone
+                // (first or last chapter) needs only a short wait; none at all gets a longer one.
+                if ((!prevEl || !nextEl) && !navWaitOver) {
+                    var wait = (prevEl || nextEl) ? $NAV_LINK_WAIT_MS : $NO_NAV_LINK_WAIT_MS;
+                    if (!navWaitId || wait < navWaitMs) {
+                        if (navWaitId) clearTimeout(navWaitId);
+                        navWaitMs = wait;
+                        navWaitId = setTimeout(function() {
+                            navWaitOver = true;
+                            tryExtract();
+                        }, wait);
+                    }
+                    return false;
+                }
+                // The page may have emptied the text while we waited for the links.
+                if ((contentEl.innerHTML || '').trim().length < 30) return false;
+                // List markers depend on the publisher's stylesheet: give it a moment to load.
+                if (!styleWaitOver && contentEl.querySelector('li') &&
+                    [].some.call(document.querySelectorAll('link[rel~="stylesheet"][href]'), function(l) { return !l.sheet && !l.disabled; })) {
+                    if (!styleWaitId) {
+                        styleWaitId = setTimeout(function() {
+                            styleWaitOver = true;
+                            tryExtract();
+                        }, $STYLE_WAIT_MS);
+                    }
+                    if (!stylePollId) {
+                        stylePollId = setTimeout(function() {
+                            stylePollId = null;
+                            tryExtract();
+                        }, 100);
+                    }
                     return false;
                 }
                 done = true;
                 cleanup();
-
-                var prevEl = document.querySelector('[class*="_prevContainer_"] a, a[rel="prev"], .t-prev-chapter, .prev-chapter a');
-                var nextEl = document.querySelector('[class*="_nextContainer_"] a, a[rel="next"], .t-next-chapter, .next-chapter a');
 
                 // Extract book prefix e.g. /library/view/<slug>/<isbn>/
                 var m = window.location.pathname.match(/(\/library\/view\/[^\/]+\/[^\/]+\/)/);
@@ -647,6 +717,7 @@ object ReaderScriptInjector {
 
             if (tryExtract()) return;
 
+            // A first, uncached load can take well over a few seconds to render.
             var root = document.documentElement || document;
             if (typeof MutationObserver === 'function' && root) {
                 observer = new MutationObserver(function() {
@@ -661,9 +732,313 @@ object ReaderScriptInjector {
                         window.__oreillyExtractingUrl = '';
                     }
                 }
-            }, 6000);
+            }, $EXTRACT_TIMEOUT_MS);
         })();
     """.trimIndent()
+    }
+
+    /** Content cleanup shared by navigated and fetched chapters; stamps live computed styles. */
+    private fun buildSanitizerJs(): String = """
+            function normalizeAlign(raw) {
+                if (!raw) return '';
+                var v = String(raw).toLowerCase().trim();
+                if (v === 'center' || v === '-webkit-center' || v === '-moz-center') return 'center';
+                if (v === 'right' || v === 'end' || v === '-webkit-right') return 'right';
+                if (v === 'left' || v === 'start' || v === '-webkit-left') return 'left';
+                if (v === 'justify' || v === 'justify-all') return 'justify';
+                return '';
+            }
+
+            function stampComputedAlignment(origRoot, cloneRoot) {
+                if (typeof window.getComputedStyle !== 'function') return;
+                // Cover every container tag that ChapterHtmlParser.extractTextAlign() inspects so
+                // alignment resets (e.g. centered div > left ul > li) are always preserved and
+                // false class/align attribute heuristics cannot override computed CSS.
+                var selector = 'h1,h2,h3,h4,h5,h6,p,blockquote,li,div,figure,figcaption,dt,dd,dl,ul,ol,section,aside,article,main,header,footer,nav';
+                var origNodes = origRoot.querySelectorAll(selector);
+                var cloneNodes = cloneRoot.querySelectorAll(selector);
+                var count = Math.min(origNodes.length, cloneNodes.length);
+                for (var i = 0; i < count; i++) {
+                    var align = normalizeAlign(window.getComputedStyle(origNodes[i]).textAlign);
+                    if (align) {
+                        cloneNodes[i].setAttribute('data-oreilly-align', align);
+                    }
+                }
+            }
+
+            // Lists the publisher shows without bullets or numbers (a book's own Contents page).
+            // Only the publisher's "#sbo-rt-content" rules count: the site's global CSS also
+            // hides markers that it then draws itself, so computed styles can't be trusted.
+            function stampHiddenMarkers(origRoot, cloneRoot) {
+                var origItems = origRoot.querySelectorAll('li');
+                if (!origItems.length) return;
+                var cloneItems = cloneRoot.querySelectorAll('li');
+                var rules = [];
+                var drawnMarkers = [];
+                function collect(list) {
+                    for (var i = 0; i < list.length; i++) {
+                        var rule = list[i];
+                        if (rule.cssRules && !rule.selectorText) {
+                            if (!rule.media || window.matchMedia(rule.media.mediaText).matches) collect(rule.cssRules);
+                        } else if (rule.selectorText && rule.selectorText.indexOf('#sbo-rt-content') !== -1 &&
+                            rule.style && rule.style.listStyleType) {
+                            rules.push(rule);
+                        } else if (rule.selectorText && rule.selectorText.indexOf('#sbo-rt-content') !== -1 &&
+                            /::?before/.test(rule.selectorText) && /counter|^(?!""$|''$)["']/.test((rule.style && rule.style.content) || '')) {
+                            // The publisher turns list-style off and draws its own numbers or bullets.
+                            drawnMarkers.push(rule.selectorText.replace(/::?before/g, ''));
+                        }
+                    }
+                }
+                for (var s = 0; s < document.styleSheets.length; s++) {
+                    try { collect(document.styleSheets[s].cssRules); } catch (e) {}
+                }
+                function declared(el) {
+                    var value = '';
+                    for (var i = 0; i < rules.length; i++) {
+                        try {
+                            if (el.matches(rules[i].selectorText)) value = rules[i].style.listStyleType;
+                        } catch (e) {}
+                    }
+                    return (el.style && el.style.listStyleType) || value;
+                }
+                var rootSize = parseFloat(window.getComputedStyle(origRoot).fontSize) || 16;
+                // How the publisher lays out such an entry, as multiples of the body text size:
+                // left margin, first-line indent, font size, space above and below, then flags.
+                function layoutOf(el) {
+                    var cs = window.getComputedStyle(el);
+                    var span = el.querySelector('span');
+                    var text = span && span.textContent.trim() === el.textContent.trim() ? span : el;
+                    var textStyle = window.getComputedStyle(text);
+                    function ratio(value) { return ((parseFloat(value) || 0) / rootSize).toFixed(3); }
+                    function hex(color) {
+                        var m = /rgba?\((\d+), (\d+), (\d+)(?:, ([\d.]+))?\)/.exec(color || '');
+                        if (!m || (m[4] !== undefined && parseFloat(m[4]) < 1)) return '';
+                        return '#' + [m[1], m[2], m[3]].map(function(n) { return ('0' + (+n).toString(16)).slice(-2); }).join('');
+                    }
+                    var background = hex(cs.backgroundColor);
+                    return [
+                        ratio(cs.marginLeft), ratio(cs.textIndent), ratio(cs.fontSize),
+                        ratio(cs.marginTop), ratio(cs.marginBottom),
+                        /sans/i.test(textStyle.fontFamily) ? 1 : 0,
+                        (parseInt(textStyle.fontWeight, 10) || 400) >= 600 ? 1 : 0,
+                        background, background ? hex(textStyle.color) : ''
+                    ].join(',');
+                }
+                // Entries with the same classes look the same: measure each kind once.
+                var layouts = {};
+                function cachedLayoutOf(el) {
+                    var span = el.querySelector('span');
+                    var key = [el.className, span ? span.className : '', el.getAttribute('style') || '',
+                        !!span && span.textContent.trim() === el.textContent.trim()];
+                    for (var up = el.parentElement; up && up !== origRoot; up = up.parentElement) {
+                        key.push(up.tagName + '.' + up.className);
+                    }
+                    key = key.join('|');
+                    return layouts[key] || (layouts[key] = layoutOf(el));
+                }
+                var count = Math.min(origItems.length, cloneItems.length);
+                for (var k = 0; k < count; k++) {
+                    var item = origItems[k];
+                    var type = declared(item) || (item.parentElement ? declared(item.parentElement) : '');
+                    var drawsOwn = drawnMarkers.some(function(selector) {
+                        try {
+                            return item.matches(selector) || (!!item.firstElementChild && item.firstElementChild.matches(selector));
+                        } catch (e) { return false; }
+                    });
+                    // The computed style guards against a more specific rule that keeps the marker.
+                    if (type === 'none' && !drawsOwn && window.getComputedStyle(item).listStyleType === 'none') {
+                        cloneItems[k].setAttribute('data-oreilly-marker', 'none');
+                        // Only entries the publisher styled itself (class rules) copy its layout.
+                        if (item.className) cloneItems[k].setAttribute('data-oreilly-box', cachedLayoutOf(item));
+                    }
+                }
+            }
+
+            function sanitizeContent(contentEl) {
+                var clone = contentEl.cloneNode(true);
+                try {
+                    stampComputedAlignment(contentEl, clone);
+                } catch (e) {
+                    if (typeof console !== 'undefined' && console.warn) {
+                        console.warn('stampComputedAlignment failed', e);
+                    }
+                }
+                try {
+                    stampHiddenMarkers(contentEl, clone);
+                } catch (e) {}
+                var bad = clone.querySelectorAll('script, iframe, object, embed');
+                for (var i = 0; i < bad.length; i++) {
+                    if (bad[i].parentNode) bad[i].parentNode.removeChild(bad[i]);
+                }
+                var all = clone.querySelectorAll('*');
+                for (var j = 0; j < all.length; j++) {
+                    var attrs = all[j].attributes;
+                    if (!attrs) continue;
+                    for (var k = attrs.length - 1; k >= 0; k--) {
+                        var name = (attrs[k].name || '').toLowerCase();
+                        if (name.indexOf('on') === 0) {
+                            all[j].removeAttribute(attrs[k].name);
+                        } else if ((name === 'href' || name === 'src') &&
+                            /^\s*javascript:/i.test(attrs[k].value || '')) {
+                            all[j].removeAttribute(attrs[k].name);
+                        }
+                    }
+                }
+                return clone.innerHTML;
+            }
+    """
+
+    /**
+     * Fetches a chapter's raw file from the loaded chapter page and renders it briefly beside the
+     * live content, so the publisher's CSS produces the same stamps as a navigated chapter.
+     * Reports to reportFetchedChapter with [token] echoed back.
+     */
+    fun buildFetchChapterScript(chapterUrl: String, apiPath: String, token: Long): String {
+        val qUrl = JSONObject.quote(chapterUrl)
+        val qPath = JSONObject.quote(apiPath)
+        val sanitizerJs = buildSanitizerJs()
+        return """
+            (function() {
+                var token = $token;
+                var chapterUrl = $qUrl;
+                var status = 0;
+                function report(result) {
+                    result.token = token;
+                    result.url = chapterUrl;
+                    result.status = status;
+                    if (window.ReaderBridge && window.ReaderBridge.reportFetchedChapter) {
+                        window.ReaderBridge.reportFetchedChapter(JSON.stringify(result));
+                    }
+                }
+                $sanitizerJs
+                var wanted = new URL($qPath, window.location.origin);
+                var contentType = '';
+                var finalUrl = '';
+                fetch(wanted.href, { credentials: 'include' })
+                    .then(function(r) {
+                        status = r.status;
+                        contentType = (r.headers.get('content-type') || '').toLowerCase();
+                        finalUrl = r.url;
+                        if (!r.ok) throw new Error('HTTP ' + r.status);
+                        if (new URL(finalUrl).pathname !== wanted.pathname) throw new Error('redirected');
+                        if (contentType.indexOf('html') === -1) throw new Error('type ' + contentType);
+                        return r.text();
+                    })
+                    .then(function(raw) {
+                        var parser = new DOMParser();
+                        var doc = null;
+                        if (contentType.indexOf('xhtml') !== -1 || /^\s*<\?xml/.test(raw) ||
+                            /<html[^>]*xmlns=["']http:\/\/www\.w3\.org\/1999\/xhtml/i.test(raw.slice(0, 1000))) {
+                            var xml = parser.parseFromString(raw, 'application/xhtml+xml');
+                            if (!xml.getElementsByTagName('parsererror').length) doc = xml;
+                        }
+                        if (!doc) doc = parser.parseFromString(raw, 'text/html');
+                        var content = doc.querySelector('#sbo-rt-content') || doc.querySelector('.sbo-rt-content');
+                        var source = content || doc.querySelector('body');
+                        var live = document.querySelector('#sbo-rt-content') || document.querySelector('.sbo-rt-content');
+                        if (!live || !live.parentNode) {
+                            report({ failed: true, retryable: true, error: 'page not rendered' });
+                            return;
+                        }
+                        if (!source) throw new Error('no content');
+                        var sheets = [].map.call(doc.querySelectorAll('link[rel~="stylesheet"][href]'), function(l) {
+                            return new URL(l.getAttribute('href'), finalUrl).pathname;
+                        });
+                        // Make it inert before it touches the live page.
+                        var bad = source.querySelectorAll('script, iframe, object, embed, style, link, meta, base');
+                        for (var i = 0; i < bad.length; i++) {
+                            // A diagram's own <style> is part of the picture.
+                            if (bad[i].localName === 'style' && bad[i].closest('svg')) continue;
+                            bad[i].parentNode.removeChild(bad[i]);
+                        }
+                        var all = source.querySelectorAll('*');
+                        for (var j = 0; j < all.length; j++) {
+                            for (var k = all[j].attributes.length - 1; k >= 0; k--) {
+                                var attr = all[j].attributes[k];
+                                if (attr.name.toLowerCase().indexOf('on') === 0 ||
+                                    /^\s*javascript:/i.test(attr.value || '')) {
+                                    all[j].removeAttribute(attr.name);
+                                }
+                            }
+                        }
+                        // Images are relative to the file that was fetched, not to the chapter page.
+                        var images = source.querySelectorAll('img');
+                        for (var m = 0; m < images.length; m++) {
+                            ['src', 'data-src', 'data-original'].forEach(function(name) {
+                                var value = images[m].getAttribute(name);
+                                if (value && value.indexOf('data:') !== 0) {
+                                    images[m].setAttribute(name, new URL(value, finalUrl).href);
+                                }
+                            });
+                            ['srcset', 'data-srcset'].forEach(function(name) {
+                                var set = images[m].getAttribute(name);
+                                if (set && set.indexOf('data:') === -1) {
+                                    images[m].setAttribute(name, set.split(',').map(function(part) {
+                                        var bits = part.trim().split(/\s+/);
+                                        if (bits[0]) bits[0] = new URL(bits[0], finalUrl).href;
+                                        return bits.join(' ');
+                                    }).join(', '));
+                                }
+                            });
+                        }
+                        var drawings = source.querySelectorAll('image');
+                        for (var d = 0; d < drawings.length; d++) {
+                            ['href', 'xlink:href'].forEach(function(name) {
+                                var value = drawings[d].getAttribute(name);
+                                if (value && value.charAt(0) !== '#' && value.indexOf('data:') !== 0) {
+                                    drawings[d].setAttribute(name, new URL(value, finalUrl).href);
+                                }
+                            });
+                        }
+                        var probe = document.createElement('div');
+                        probe.id = 'sbo-rt-content';
+                        probe.className = live.className;
+                        probe.style.cssText = 'position:absolute;left:-100000px;top:0;visibility:hidden;width:' +
+                            live.clientWidth + 'px';
+                        for (var n = 0; n < source.childNodes.length; n++) {
+                            probe.appendChild(document.importNode(source.childNodes[n], true));
+                        }
+                        if (probe.innerHTML.trim().length < 30) throw new Error('empty');
+                        var startedAt = Date.now();
+                        function stamp() {
+                            var loading = [].some.call(document.querySelectorAll('link[rel~="stylesheet"][href]'),
+                                function(l) { return !l.sheet && !l.disabled; });
+                            if (loading) {
+                                // Elapsed time, not polls: a hidden page's timers can be throttled.
+                                if (Date.now() - startedAt >= $STYLE_WAIT_MS) {
+                                    report({ failed: true, retryable: true, error: 'styles not ready' });
+                                    return;
+                                }
+                                setTimeout(stamp, 100);
+                                return;
+                            }
+                            // The page may have replaced its content while we waited.
+                            if (!live.isConnected) {
+                                report({ failed: true, retryable: true, error: 'page not rendered' });
+                                return;
+                            }
+                            try {
+                                var html;
+                                live.parentNode.appendChild(probe);
+                                try {
+                                    html = sanitizeContent(probe);
+                                } finally {
+                                    live.parentNode.removeChild(probe);
+                                }
+                                report({ html: html, sheets: sheets, marked: !!content });
+                            } catch (e) {
+                                report({ failed: true, error: String(e).slice(0, 200) });
+                            }
+                        }
+                        stamp();
+                    })
+                    .catch(function(e) {
+                        report({ failed: true, error: String((e && e.message) || e).slice(0, 200) });
+                    });
+            })();
+        """.trimIndent()
+    }
 
     /**
      * Attempts in-page SPA soft navigation by clicking a matching link inside the already-loaded
@@ -809,9 +1184,9 @@ object ReaderScriptInjector {
             (function() {
                 try {
                     var target = new URL($qUrl);
-                    var m = target.pathname.match(/^(\/library\/view\/[^\/]+\/([^\/]+)\/)/);
+                    var m = target.pathname.match(/^(\/library\/view\/[^\/]+\/([^\/]+))(?:\/|$)/i);
                     if (!m) return;
-                    var bookPrefix = m[1];
+                    var bookPrefix = m[1] + '/';
                     var isbn = m[2];
                     // Also fetch the official full book title from catalog search so History/Continue Reading
                     // never stay stuck on a truncated O'Reilly URL slug (e.g. "Concrete Mathematics A").
@@ -826,73 +1201,30 @@ object ReaderScriptInjector {
                         })
                         .catch(function() {});
                     var apiUrl = '/api/v2/epubs/urn:orm:book:' + encodeURIComponent(isbn) + '/table-of-contents/';
+                    function failed() {
+                        if (window.ReaderBridge && window.ReaderBridge.reportBookTocFailed) {
+                            window.ReaderBridge.reportBookTocFailed(bookPrefix.toLowerCase());
+                        }
+                    }
                     fetch(apiUrl, { credentials: 'include' })
                         .then(function(r) {
                             if (!r.ok) throw new Error('HTTP ' + r.status);
                             return r.json();
                         })
                         .then(function(data) {
-                            if (!Array.isArray(data)) return;
-                            var items = [];
-                            var seenUrls = {};
-                            function flattenNodes(nodes, depth) {
-                                if (!Array.isArray(nodes) || depth > 4) return;
-                                for (var i = 0; i < nodes.length; i++) {
-                                    var node = nodes[i];
-                                    if (!node) continue;
-                                    var refId = String(node.reference_id || '');
-                                    var ourn = String(node.ourn || '');
-                                    var rawHref = String(node.href || node.url || '');
-                                    var file = '';
-                                    var fragment = '';
-                                    if (refId.indexOf('-/') !== -1) {
-                                        var refPart = refId.split('-/')[1];
-                                        var refHash = refPart.indexOf('#');
-                                        if (refHash !== -1) {
-                                            file = refPart.substring(0, refHash);
-                                            fragment = refPart.substring(refHash + 1);
-                                        } else {
-                                            file = refPart;
-                                        }
-                                    } else if (ourn.indexOf(':chapter:') !== -1) {
-                                        file = ourn.split(':chapter:')[1];
-                                    }
-                                    if (!fragment && rawHref.indexOf('#') !== -1) {
-                                        fragment = rawHref.substring(rawHref.indexOf('#') + 1);
-                                    }
-                                    if (!fragment && node.fragment) {
-                                        fragment = String(node.fragment).replace(/^#+/, '');
-                                    }
-                                    file = file.replace(/^\/+/, '').split('#')[0];
-                                    if (file) {
-                                        var fullUrl = target.origin + bookPrefix + file + (fragment ? '#' + fragment : '');
-                                        if (!seenUrls[fullUrl]) {
-                                            seenUrls[fullUrl] = true;
-                                            items.push({
-                                                url: fullUrl,
-                                                file: file,
-                                                title: String(node.title || file).trim(),
-                                                duration: Math.max(0, Number(node.duration) || 0),
-                                                depth: depth
-                                            });
-                                        }
-                                        if (Array.isArray(node.children) && node.children.length > 0) {
-                                            flattenNodes(node.children, depth + 1);
-                                        }
-                                    } else if (Array.isArray(node.children) && node.children.length > 0) {
-                                        flattenNodes(node.children, depth);
-                                    }
-                                }
-                            }
-                            flattenNodes(data, 0);
+                            if (!Array.isArray(data)) return failed();
+                            ${buildTocFlattenerJs()}
+                            var items = __flattenToc(data, target.origin, bookPrefix);
                             if (items.length > 0 && window.ReaderBridge && window.ReaderBridge.reportBookToc) {
                                 window.ReaderBridge.reportBookToc(JSON.stringify({
                                     bookKey: bookPrefix.toLowerCase(),
                                     items: items
                                 }));
+                            } else {
+                                failed();
                             }
                         })
-                        .catch(function() {});
+                        .catch(failed);
                 } catch (e) {}
             })();
         """.trimIndent()

@@ -18,6 +18,7 @@ class HiddenEngine(
 ) {
     val activePurpose: HiddenLoadPurpose get() = session.activePurpose
     val activeUrl: String? get() = session.activeUrl
+    val activeToken: Long? get() = session.activeToken
     val isBusy: Boolean get() = activePurpose != HiddenLoadPurpose.IDLE
 
     /** URL of the page currently loaded in the engine WebView (blank if none). */
@@ -73,6 +74,14 @@ class HiddenEngine(
     /** Forgets the active request without stopping the WebView. */
     fun clearRequest() = session.clearActiveRequest()
 
+    /** Cancels and clears the active request only if its token matches [token]. */
+    fun cancelIfTokenMatches(token: Long): Boolean {
+        if (session.activeToken != token) return false
+        stopIfBusy()
+        session.clearActiveRequest()
+        return true
+    }
+
     fun upgradeActivePreloadTo(purpose: HiddenLoadPurpose, url: String): Boolean =
         session.upgradeActivePreloadTo(purpose, url)
 
@@ -93,45 +102,17 @@ class HiddenEngine(
     }
 
     /**
-     * Prefers in-page SPA soft navigation (clicking the matching link inside the loaded
-     * O'Reilly page) so React swaps only the chapter content without tearing down the page.
-     * Falls back immediately to loadUrl() when switching books or no link matches, and after
-     * a timeout if the SPA transition stalls.
+     * Loads [targetUrl] as a clean full-document navigation (stripping any `#fragment` so the
+     * WebView always creates a fresh document instead of doing a same-document hash scroll).
+     * The native reader handles `#fragment` jumps directly.
      */
     fun navigate(targetUrl: String, purpose: HiddenLoadPurpose) {
         val targetKey = ReaderSessionController.normalizeCacheKey(targetUrl)
-        val currentBook = ReaderSessionController.extractBookKey(pageUrl)
-        val targetBook = ReaderSessionController.extractBookKey(targetKey)
-        val canTrySpa = currentBook.isNotBlank() &&
-            currentBook == targetBook &&
-            targetBook.contains("/library/view/") &&
-            !ReaderSessionController.isBookOverviewUrl(targetKey)
-        if (!canTrySpa) {
-            webView.loadUrl(targetUrl)
-            return
-        }
-        evaluate(ReaderScriptInjector.buildSpaNavigateScript(targetKey)) { result ->
-            if (!isStillLoading(purpose, targetKey)) return@evaluate
-            val clicked = result?.contains("CLICKED") == true
-            Log.d(TAG, "spaNav purpose=$purpose target=$targetKey result=$result")
-            if (!clicked) {
-                webView.loadUrl(targetUrl)
-                return@evaluate
-            }
-            postDelayed(SPA_TIMEOUT_MS) {
-                if (isStillLoading(purpose, targetKey)) {
-                    Log.d(TAG, "spaNav timeout -> loadUrl target=$targetKey")
-                    webView.loadUrl(targetUrl)
-                }
-            }
-        }
+        Log.d(TAG, "navigate purpose=$purpose target=$targetKey")
+        webView.loadUrl(targetKey)
     }
-
-    private fun isStillLoading(purpose: HiddenLoadPurpose, targetKey: String): Boolean =
-        activePurpose == purpose && activeUrl == targetKey
 
     companion object {
         const val TAG = "LibraryProxyReader"
-        private const val SPA_TIMEOUT_MS = 900L
     }
 }

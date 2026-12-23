@@ -15,8 +15,10 @@ class ReaderBridge(
     private val onRequestPrevChapter: (beforeUrl: String) -> Unit = {},
     private val onActiveChapterChanged: (url: String, title: String, percent: Int) -> Unit = { _, _, _ -> },
     private val onBookTocFetched: (json: String) -> Unit = {},
-    private val onBookStartUrl: (url: String) -> Unit = {},
-    private val onBookTitleResolved: (bookKey: String, title: String) -> Unit = { _, _ -> }
+    private val onBookTocFailed: (bookKey: String) -> Unit = {},
+    private val onBookStartUrl: (url: String, pageUrl: String) -> Unit = { _, _ -> },
+    private val onBookTitleResolved: (bookKey: String, title: String) -> Unit = { _, _ -> },
+    private val onChapterFetched: (json: String) -> Unit = {}
 ) {
     @JavascriptInterface
     fun reportScroll(url: String, percent: Int) {
@@ -41,6 +43,11 @@ class ReaderBridge(
     @JavascriptInterface
     fun reportChapterData(json: String) {
         onChapterExtracted(json)
+    }
+
+    @JavascriptInterface
+    fun reportFetchedChapter(json: String) {
+        onChapterFetched(json)
     }
 
     @JavascriptInterface
@@ -79,8 +86,13 @@ class ReaderBridge(
     }
 
     @JavascriptInterface
-    fun reportBookStartUrl(url: String) {
-        onBookStartUrl(url)
+    fun reportBookTocFailed(bookKey: String) {
+        onBookTocFailed(bookKey)
+    }
+
+    @JavascriptInterface
+    fun reportBookStartUrl(url: String, pageUrl: String) {
+        onBookStartUrl(url, pageUrl)
     }
 
     @JavascriptInterface

@@ -214,9 +214,10 @@ class MainActivity : AppCompatActivity(), AppNavigator {
     override fun onPause() {
         super.onPause()
         CookieManager.getInstance().flush()
+        // Not state.currentScrollPercent: it is reset to 0 while the next chapter is loading.
+        reader.flushProgress()
         if (state.currentUrl.isNotBlank()) {
             prefs.lastUrl = state.currentUrl
-            db.updateScrollProgress(state.currentUrl, state.currentScrollPercent)
         }
     }
 
@@ -238,7 +239,8 @@ class MainActivity : AppCompatActivity(), AppNavigator {
             BookCoverLoader.trimMemory()
             reader.chapterCache.trimTo(ChapterCache.DEFAULT_MAX_BYTES / 4)
         }
-        if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL ||
+        // TRIM_MEMORY_UI_HIDDEN only means the app left the screen; keep chapters for the return.
+        if (level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL ||
             level >= ComponentCallbacks2.TRIM_MEMORY_COMPLETE
         ) {
             reader.chapterCache.clear()
@@ -524,7 +526,11 @@ class MainActivity : AppCompatActivity(), AppNavigator {
                     1 -> if (auth.requireAuthenticated()) openHistory()
                     2 -> if (auth.requireAuthenticated()) chrome.setFullscreen(!chrome.isFullscreen)
                     3 -> auth.reauthViaLibraryPortal()
-                    4 -> if (state.uiMode == UiMode.AUTH || auth.requireAuthenticated()) engine.reload()
+                    4 -> if (state.uiMode == UiMode.READER) {
+                        if (auth.requireAuthenticated()) reader.reloadCurrentChapter()
+                    } else if (state.uiMode == UiMode.AUTH || auth.requireAuthenticated()) {
+                        engine.reload()
+                    }
                     5 -> if (auth.requireAuthenticated()) openCurrentInExternalBrowser()
                     6 -> openSettings()
                 }

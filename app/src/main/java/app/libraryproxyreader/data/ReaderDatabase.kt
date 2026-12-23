@@ -47,6 +47,10 @@ class ReaderDatabase(context: Context) :
             // Invalidate flat v2 TOC caches so books re-fetch nested subsections once.
             db.execSQL("DELETE FROM $TABLE_BOOK_TOC")
         }
+        if (oldVersion < 5) {
+            // Invalidate cached TOCs so books with malformed pre-fix entries re-fetch cleanly.
+            db.execSQL("DELETE FROM $TABLE_BOOK_TOC")
+        }
     }
 
     private fun createBookTocTable(db: SQLiteDatabase) {
@@ -394,7 +398,7 @@ class ReaderDatabase(context: Context) :
 
     companion object {
         private const val DB_NAME = "oreilly_reader.db"
-        private const val DB_VERSION = 3
+        private const val DB_VERSION = 5
         private const val TABLE_BOOKMARKS = "bookmarks"
         private const val TABLE_HISTORY = "history"
         private const val TABLE_BOOK_TOC = "book_toc"

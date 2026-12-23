@@ -25,6 +25,20 @@ data class ChapterPayload(
     )
 }
 
+/** How a raw-file chapter fetch went; a successful one also parses as a [ChapterPayload]. */
+data class FetchedChapterResult(
+    val token: Long,
+    val status: Int,
+    val failed: Boolean,
+    val error: String,
+    /** The loaded page wasn't ready; says nothing about the book. */
+    val retryable: Boolean,
+    /** True if the file has the chapter content marker, not just a body. */
+    val marked: Boolean,
+    /** Stylesheets the chapter file itself links. */
+    val sheets: Set<String>
+)
+
 /** The official structured TOC for a book. */
 data class BookTocPayload(
     /** Lower-cased book key; blank when the payload is unusable. */
@@ -79,6 +93,20 @@ object EnginePayloads {
         )
     }
 
+    fun parseFetchResult(rawJson: String): FetchedChapterResult {
+        val obj = JSONObject(rawJson)
+        val sheets = obj.optJSONArray("sheets")
+        return FetchedChapterResult(
+            token = obj.optLong("token", -1L),
+            status = obj.optInt("status", 0),
+            failed = obj.optBoolean("failed", false),
+            error = obj.optString("error"),
+            retryable = obj.optBoolean("retryable", false),
+            marked = obj.optBoolean("marked", false),
+            sheets = (0 until (sheets?.length() ?: 0)).map { sheets!!.optString(it) }.toSet()
+        )
+    }
+
     fun parseBookToc(rawJson: String): BookTocPayload {
         val obj = JSONObject(rawJson)
         val bookKey = obj.optString("bookKey").lowercase()
@@ -89,6 +117,7 @@ object EnginePayloads {
                 val url = item.optString("url")
                 val file = item.optString("file")
                 if (url.isBlank() || file.isBlank()) continue
+                if (!url.contains("/library/view/", ignoreCase = true)) continue
                 chapters.add(
                     BookChapterMeta(
                         url = url,

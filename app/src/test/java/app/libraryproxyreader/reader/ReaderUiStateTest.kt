@@ -80,4 +80,27 @@ class ReaderUiStateTest {
             ).canNext
         )
     }
+
+    @Test
+    fun `deriveNavState with official TOC ignores stale DOM link that skips a chapter`() {
+        val toc = listOf(
+            TocEntry("Ch 12", "$proxyOneOrigin/library/view/-/$isbn/c12.xhtml", isSub = false, depth = 0),
+            TocEntry("Ch 13", "$proxyOneOrigin/library/view/-/$isbn/c13.xhtml", isSub = false, depth = 0),
+            TocEntry("Ch 14", "$proxyOneOrigin/library/view/-/$isbn/c14.xhtml", isSub = false, depth = 0)
+        )
+        val current = "$proxyTwoOrigin/library/view/comptia-security-study/$isbn/c12.xhtml"
+        val state = ReaderUiStateDeriver.deriveNavState(
+            currentUrl = current,
+            chapterToc = toc,
+            domPrevUrl = "",
+            domNextUrl = "$proxyTwoOrigin/library/view/comptia-security-study/$isbn/c14.xhtml",
+            activeOrigin = proxyTwoOrigin,
+            isLoading = false,
+            chromeVisible = true,
+            isFullscreen = false,
+            inReaderMode = true,
+            hasOfficialToc = true
+        )
+        assertEquals("$proxyTwoOrigin/library/view/-/$isbn/c13.xhtml", state.nextUrl)
+    }
 }

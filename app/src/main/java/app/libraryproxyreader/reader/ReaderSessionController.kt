@@ -1,5 +1,7 @@
 package app.libraryproxyreader.reader
 
+import java.util.concurrent.ConcurrentHashMap
+
 enum class HiddenLoadPurpose {
     IDLE,
     DISPLAY,
@@ -54,6 +56,9 @@ class ReaderSessionController {
 
     val activeUrl: String?
         get() = activeRequest?.expectedUrl
+
+    val activeToken: Long?
+        get() = activeRequest?.token
 
     fun beginHiddenLoad(purpose: HiddenLoadPurpose, url: String): HiddenLoadRequest {
         val cleanUrl = normalizeCacheKey(url)
@@ -362,7 +367,25 @@ class ReaderSessionController {
             return historyUrls.filter { key(it) == target }
         }
 
-        fun extractFileName(url: String): String {
+        /** Results of pure URL-to-key functions; scrolling asks for the same ones every frame. */
+        private val canonicalKeys = ConcurrentHashMap<String, String>()
+        private val bookIdentities = ConcurrentHashMap<String, String>()
+        private val fileNames = ConcurrentHashMap<String, String>()
+        private const val MAX_MEMOIZED_URLS = 4_000
+
+        private inline fun memoize(
+            memo: ConcurrentHashMap<String, String>,
+            url: String,
+            compute: () -> String
+        ): String {
+            memo[url]?.let { return it }
+            if (memo.size >= MAX_MEMOIZED_URLS) memo.clear()
+            return compute().also { memo[url] = it }
+        }
+
+        fun extractFileName(url: String): String = memoize(fileNames, url) { computeFileName(url) }
+
+        private fun computeFileName(url: String): String {
             val path = extractPath(url).lowercase().trimEnd('/')
             if (path.isBlank()) return ""
             return path.substringAfterLast('/')
@@ -372,14 +395,18 @@ class ReaderSessionController {
             return BOOK_OVERVIEW_REGEX.matches(extractPath(url).lowercase())
         }
 
-        fun bookIdentity(url: String): String =
+        fun bookIdentity(url: String): String = memoize(bookIdentities, url) {
             extractBookIsbn(url).lowercase().ifBlank { extractBookKey(url) }
+        }
 
         /**
          * Proxy-, slug-, query-, and fragment-independent chapter identity used for cache lookups,
          * continuous-scroll deduplication, anchor jumps, and TOC/progress matching.
          */
-        fun canonicalChapterKey(url: String): String {
+        fun canonicalChapterKey(url: String): String =
+            memoize(canonicalKeys, url) { computeCanonicalChapterKey(url) }
+
+        private fun computeCanonicalChapterKey(url: String): String {
             if (url.isBlank()) return ""
             val clean = url.substringBefore("#").substringBefore("?").trim()
             val bookId = bookIdentity(clean)
@@ -403,41 +430,84 @@ class ReaderSessionController {
                 "$scheme://$host$port"
             }.getOrDefault("")
 
-            // Collect distinct chapter-level URLs in TOC order (deduplicating by bookId + file
+            // Collect distinct chapter-level URLs in full TOC order (deduplicating by bookId + file
             // so subsections pointing to #anchors in the same file don't duplicate the chapter).
-            // Prefer depth == 0 entries first; if the current chapter isn't at depth == 0 (e.g.
-            // chapters nested under "Part I / Part II"), fall back to all distinct chapter files.
-            fun findInEntries(entries: List<TocEntry>): String {
-                val uniqueFiles = mutableListOf<Pair<String, String>>() // (bookId|file, normalizedUrl)
-                val seen = HashSet<String>()
-                for (entry in entries) {
-                    val norm = normalizeCacheKey(entry.url)
-                    if (norm.isBlank()) continue
-                    val bk = bookIdentity(norm)
-                    val fn = extractFileName(norm)
-                    val id = if (bk.isNotBlank() && fn.isNotBlank()) "$bk|$fn" else norm
-                    if (seen.add(id)) {
-                        uniqueFiles.add(id to norm)
-                    }
-                }
-                val activeId = if (activeBookId.isNotBlank() && activeFile.isNotBlank()) {
-                    "$activeBookId|$activeFile"
-                } else {
-                    activeKey
-                }
-                val idx = uniqueFiles.indexOfFirst { (id, norm) -> id == activeId || norm == activeKey }
-                val targetIdx = idx + delta
-                if (idx < 0 || targetIdx !in uniqueFiles.indices) return ""
-                val rawTarget = uniqueFiles[targetIdx].second
-                return if (activeOrigin.isNotBlank()) {
-                    rewriteToActiveOrigin(rawTarget, activeOrigin)
-                } else {
-                    rawTarget
+            // Walking the full list avoids skipping chapters nested under "Part I / Part II".
+            val uniqueFiles = mutableListOf<Pair<String, String>>() // (bookId|file, normalizedUrl)
+            val seen = HashSet<String>()
+            for (entry in toc) {
+                val norm = normalizeCacheKey(entry.url)
+                if (norm.isBlank()) continue
+                val bk = bookIdentity(norm)
+                val fn = extractFileName(norm)
+                val id = if (bk.isNotBlank() && fn.isNotBlank()) "$bk|$fn" else norm
+                if (seen.add(id)) {
+                    uniqueFiles.add(id to norm)
                 }
             }
+            val activeId = if (activeBookId.isNotBlank() && activeFile.isNotBlank()) {
+                "$activeBookId|$activeFile"
+            } else {
+                activeKey
+            }
+            val idx = uniqueFiles.indexOfFirst { (id, norm) -> id == activeId || norm == activeKey }
+            val targetIdx = idx + delta
+            if (idx < 0 || targetIdx !in uniqueFiles.indices) return ""
+            val rawTarget = uniqueFiles[targetIdx].second
+            return if (activeOrigin.isNotBlank()) {
+                rewriteToActiveOrigin(rawTarget, activeOrigin)
+            } else {
+                rawTarget
+            }
+        }
 
-            val topLevel = toc.filter { it.depth == 0 && !it.isSub }
-            return findInEntries(topLevel).ifBlank { findInEntries(toc) }
+        /**
+         * Shared resolver for previous/next chapter URLs:
+         * 1. When [hasOfficialToc] is true and [currentUrl] is in [toc], prefer the TOC neighbour
+         *    so stale DOM links cannot skip chapters.
+         * 2. Exception: if [domCandidate] points to a valid page NOT listed in [toc] (cover,
+         *    copyright, unlisted front/back matter), allow it so those pages are not skipped.
+         * 3. Otherwise fall back to [domCandidate], then [findAdjacentTocUrl].
+         */
+        fun resolveAdjacentChapterUrl(
+            currentUrl: String,
+            delta: Int,
+            toc: List<TocEntry>,
+            domCandidate: String,
+            hasOfficialToc: Boolean,
+            activeOrigin: String = ""
+        ): String {
+            val currentCanonical = canonicalChapterKey(currentUrl)
+            fun clean(raw: String): String {
+                if (raw.isBlank()) return ""
+                val rewritten = if (activeOrigin.isNotBlank()) {
+                    rewriteToActiveOrigin(raw, activeOrigin)
+                } else {
+                    raw
+                }
+                return rewritten.takeIf {
+                    canonicalChapterKey(it) != currentCanonical
+                }.orEmpty()
+            }
+
+            val cleanDom = clean(domCandidate)
+            val fromToc = clean(findAdjacentTocUrl(currentUrl, delta, toc))
+
+            if (hasOfficialToc && toc.isNotEmpty()) {
+                val tocKeys = toc.map { canonicalChapterKey(it.url) }.toSet()
+                val currentInToc = currentCanonical in tocKeys
+                if (currentInToc) {
+                    val sameBook = bookIdentity(cleanDom) == bookIdentity(currentUrl)
+                    val isOverview = isBookOverviewUrl(cleanDom)
+                    if (cleanDom.isNotBlank() && sameBook && !isOverview &&
+                        canonicalChapterKey(cleanDom) !in tocKeys
+                    ) {
+                        return cleanDom
+                    }
+                    return fromToc
+                }
+            }
+            return cleanDom.ifBlank { fromToc }
         }
 
         fun findCurrentTocIndex(currentUrl: String, toc: List<TocEntry>): Int {

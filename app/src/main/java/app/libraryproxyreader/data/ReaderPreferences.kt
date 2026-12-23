@@ -21,6 +21,9 @@ class ReaderPreferences(context: Context) {
         get() = prefs.getString(KEY_EXTRA_DOMAINS, "")?.trim().orEmpty()
         set(value) = prefs.edit().putString(KEY_EXTRA_DOMAINS, value.trim()).apply()
 
+    val fastChapterFetchEnabled: Boolean
+        get() = prefs.getBoolean("fast_chapter_fetch", false)
+
     var lastUrl: String
         get() = prefs.getString(KEY_LAST_URL, "").orEmpty()
         set(value) = prefs.edit().putString(KEY_LAST_URL, value).apply()

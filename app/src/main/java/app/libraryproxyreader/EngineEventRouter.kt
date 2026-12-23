@@ -70,7 +70,8 @@ class EngineEventRouter(
         onChapterPrefetched = { json -> onUi { reader.onChapterPrefetched(json) } },
         onSearchResults = { json -> onUi { search.onResults(json) } },
         onBookTocFetched = { json -> onUi { reader.onBookTocFetched(json) } },
-        onBookStartUrl = { url -> onUi { reader.onBookStartUrlResolved(url) } },
+        onBookTocFailed = { bookKey -> onUi { reader.onBookTocFailed(bookKey) } },
+        onBookStartUrl = { url, pageUrl -> onUi { reader.onBookStartUrlResolved(url, pageUrl) } },
         onBookTitleResolved = { bookKey, fullTitle ->
             onUi {
                 if (bookKey.isNotBlank() && fullTitle.isNotBlank()) {
@@ -82,7 +83,8 @@ class EngineEventRouter(
                     navigator.refreshLibraryHomeIfShowing()
                 }
             }
-        }
+        },
+        onChapterFetched = { json -> onUi { reader.onChapterFetched(json) } }
     )
 
     /** Scroll progress reported by the page itself; only meaningful while the WebView is visible. */
@@ -161,6 +163,7 @@ class EngineEventRouter(
             onUi {
                 binding.progressBar.visibility = View.GONE
                 binding.swipeRefresh.isRefreshing = false
+                reader.onMainFrameLoadError()
                 val desc = error?.description?.toString().orEmpty()
                 Toast.makeText(activity, "Network error loading page: $desc", Toast.LENGTH_LONG).show()
             }

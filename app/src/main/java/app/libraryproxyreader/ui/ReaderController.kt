@@ -3,6 +3,7 @@ package app.libraryproxyreader.ui
 import android.net.Uri
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.util.Log
 import android.view.GestureDetector
 import android.view.MotionEvent
@@ -22,15 +23,22 @@ import app.libraryproxyreader.reader.CachedChapter
 import app.libraryproxyreader.reader.ChapterCache
 import app.libraryproxyreader.reader.ChapterHtmlParser
 import app.libraryproxyreader.reader.EnginePayloads
+import app.libraryproxyreader.reader.ChapterPayload
+import app.libraryproxyreader.reader.FastChapterFetch
+import app.libraryproxyreader.reader.FetchedChapterResult
 import app.libraryproxyreader.reader.HiddenLoadPurpose
+import app.libraryproxyreader.reader.PendingProgress
 import app.libraryproxyreader.reader.ReaderBlock
 import app.libraryproxyreader.reader.ReaderNavState
 import app.libraryproxyreader.reader.ReaderSessionController
 import app.libraryproxyreader.reader.ReaderUiStateDeriver
+import app.libraryproxyreader.reader.TocFetchGate
 import app.libraryproxyreader.reader.TocEntry
+import app.libraryproxyreader.util.Perf
 import app.libraryproxyreader.util.UrlUtils
 import app.libraryproxyreader.web.HiddenEngine
 import app.libraryproxyreader.web.ReaderScriptInjector
+import java.util.concurrent.Executors
 
 /**
  * The native chapter reader: renders chapters the hidden engine extracts into a RecyclerView,
@@ -45,7 +53,9 @@ class ReaderController(
     private val state: AppState,
     private val engine: HiddenEngine,
     private val chrome: ReaderChromeController,
-    private val navigator: AppNavigator
+    private val navigator: AppNavigator,
+    /** True while a silent sign-in owns the engine, so the reader must not navigate it. */
+    private val isEngineReserved: () -> Boolean = { false }
 ) {
     val chapterCache = ChapterCache()
 
@@ -60,13 +70,60 @@ class ReaderController(
     private var prevChapterUrl = ""
     private var nextChapterUrl = ""
 
+    private val pendingProgress = PendingProgress()
+    private val saveProgressRunnable = Runnable { flushProgress() }
+    private val parseExecutor = Executors.newSingleThreadExecutor()
+
+    // TOC request: waits for the engine to be idle, then holds off background navigation.
+    private val tocGate = TocFetchGate()
+    private var tocFetchUrl = ""
+    private var tocFetchSent = false
+    private var showTocWhenLoaded = false
+    private val tocTimeoutRunnable = Runnable { tocGate.pendingBookKey?.let(::retryOrGiveUpToc) }
+    private val tocFetchRunnable = object : Runnable {
+        override fun run() {
+            if (!tocGate.isPending) return
+            if (engine.isBusy || isEngineReserved()) {
+                handler.postDelayed(this, TOC_BUSY_RECHECK_MS)
+                return
+            }
+            tocFetchSent = true
+            handler.postDelayed(tocTimeoutRunnable, TOC_REQUEST_TIMEOUT_MS)
+            engine.evaluate(ReaderScriptInjector.buildFetchBookTocScript(tocFetchUrl))
+        }
+    }
+
     // Loading / scrolling state
     private val preloadQueue = ArrayDeque<String>()
+    // Raw-file chapter fetching (see FastChapterFetch).
+    private val fastFetch = FastChapterFetch()
+    /** The last chapter loaded by navigation: what a fetched copy is checked against. */
+    private var navigatedChapter: CachedChapter? = null
+    private var verifyToken = 0L
+    private var verifying: CachedChapter? = null
+    /** After a failed check, the page gets a moment before the next one. */
+    private var verifyNotBefore = 0L
+    private val delayedPumpRunnable = Runnable { pumpPreloadQueue() }
+    private val verifyTimeoutRunnable = Runnable {
+        verifying?.let { recordCheckFailure(ReaderSessionController.bookIdentity(it.url)) }
+        endVerification()
+    }
+    private var fetchFallbackRunnable: Runnable? = null
+    /** A chapter the user asked to reload, which must go through a real page load. */
+    private var navigateOnlyUrl = ""
+    private var loadStartedAt = 0L
+
     private var userHasScrolled = false
+    /**
+     * The URL being opened while the "Loading book…" block is on screen, which is not a chapter
+     * and has no reading position.
+     */
+    private var placeholderUrl: String? = null
     private var isAppendingChapter = false
     private var isPrependingChapter = false
     private var pendingFragment: String? = null
     private var skipNextRestoreScroll = false
+    private var requestTimeoutRunnable: Runnable? = null
 
     var isChapterNavLoading = false
         private set
@@ -86,6 +143,8 @@ class ReaderController(
     }
 
     fun release() {
+        flushProgress()
+        parseExecutor.shutdownNow()
         handler.removeCallbacksAndMessages(null)
     }
 
@@ -100,6 +159,7 @@ class ReaderController(
             onWebBlockClick = { block, palette -> WebBlockDialog.show(activity, block, palette) }
         )
         val rv = binding.readerRecyclerView
+        rv.setItemViewCacheSize(OFFSCREEN_VIEW_CACHE)
         rv.layoutManager = layoutManager
         rv.adapter = adapter
 
@@ -163,9 +223,20 @@ class ReaderController(
 
     /** Called by MainActivity whenever it switches to a non-reader mode. */
     fun onLeaveReader() {
+        flushProgress()
         handler.removeCallbacks(chapterNavTimeoutRunnable)
+        cancelRequestTimeout()
         isChapterNavLoading = false
         skipNextRestoreScroll = false
+        preloadQueue.clear()
+        if (engine.activePurpose != HiddenLoadPurpose.IDLE) {
+            engine.cancel()
+        }
+        isAppendingChapter = false
+        isPrependingChapter = false
+        cancelTocFetch()
+        cancelFetchFallback()
+        endVerification()
     }
 
     /** Re-derives the nav bar and book progress for the current chapter. */
@@ -181,8 +252,28 @@ class ReaderController(
     }
 
     fun showTocSheet() {
+        if (isReading && isChapterNavLoading) {
+            // The current URL may still be the previous book's: open once the chapter is shown.
+            showTocWhenLoaded = true
+            Toast.makeText(activity, "Loading table of contents…", Toast.LENGTH_SHORT).show()
+            return
+        }
+        if (isReading && !hasOfficialTocFor(state.currentUrl)) {
+            // Not loaded yet (or an earlier request failed): fetch it now and open when it lands.
+            loadBookTocIfNeeded(state.currentUrl, userRequested = true)
+            if (tocGate.isPending) {
+                showTocWhenLoaded = true
+                Toast.makeText(activity, "Loading table of contents…", Toast.LENGTH_SHORT).show()
+                return
+            }
+        }
+        openTocSheet()
+    }
+
+    /** Shows the official TOC, or failing that the links scraped from the page. */
+    private fun openTocSheet() {
         if (chapterToc.isEmpty()) {
-            Toast.makeText(activity, "Open a book chapter to view its Table of Contents", Toast.LENGTH_SHORT).show()
+            Toast.makeText(activity, "Couldn't load the table of contents. Tap Contents to retry.", Toast.LENGTH_SHORT).show()
             return
         }
         val nav = deriveNavState()
@@ -218,26 +309,43 @@ class ReaderController(
      * loading it in the hidden engine while the reader shows a loading state.
      */
     fun openChapter(url: String, fragment: String?) {
+        if (isEngineReserved()) return
+        flushProgress()
         val key = normalizeCacheKey(url)
         if (isReading && fragment != null && adapter.hasChapter(key)) {
-            scrollToAnchor(key, fragment)
+            scrollToAnchor(key, fragment, fallbackToChapterStart = true)
             return
         }
+        // Still on the loading block: Reload should now retry this URL.
+        if (placeholderUrl != null) placeholderUrl = url
 
         val isBookOverview = ReaderSessionController.isBookOverviewUrl(url)
         val switchingBook = state.currentUrl.isNotBlank() &&
             extractBookKey(url) != extractBookKey(state.currentUrl)
         if (switchingBook) {
+            // Still loading means this is the same open (overview -> start chapter): keep the tap.
+            val keepTocRequest = showTocWhenLoaded && isChapterNavLoading
             resetForNewBook()
+            showTocWhenLoaded = keepTocRequest
         }
         prepareForNavigation(fragment)
+        preloadQueue.clear()
+        if (!isChapterNavLoading) showTocWhenLoaded = false
 
         if (!isBookOverview) {
             val cached = chapterCache[key]
             if (cached != null) {
                 // Instant chapter switch from the prefetch cache. Cancel any in-flight hidden
                 // load so a late extraction can't overwrite this chapter or snap back.
-                engine.cancel()
+                // A preload of a neighbouring chapter is still useful: let it finish.
+                val (prev, next) = resolveAdjacent(cached.url, cached.prevUrl, cached.nextUrl)
+                val loading = ReaderSessionController.canonicalChapterKey(engine.activeUrl.orEmpty())
+                val keepPreload = engine.activePurpose == HiddenLoadPurpose.PRELOAD && loading.isNotBlank() &&
+                    listOf(prev, next).any { ReaderSessionController.canonicalChapterKey(it) == loading }
+                if (!keepPreload) {
+                    cancelRequestTimeout()
+                    engine.cancel()
+                }
                 displayCachedChapter(cached, fragment)
                 return
             }
@@ -245,9 +353,10 @@ class ReaderController(
 
         val upgradedPreload = !isBookOverview && engine.upgradeActivePreloadTo(HiddenLoadPurpose.DISPLAY, url)
         if (!upgradedPreload) {
-            engine.begin(HiddenLoadPurpose.DISPLAY, url)
+            beginEngineLoad(HiddenLoadPurpose.DISPLAY, url)
+        } else {
+            engine.activeToken?.let { scheduleRequestTimeout(it, HiddenLoadPurpose.DISPLAY) }
         }
-        preloadQueue.clear()
         if (switchingBook) {
             showBookLoadingPlaceholder(url)
         }
@@ -262,11 +371,12 @@ class ReaderController(
         if (isBookOverview) {
             engine.loadUrl(url)
         } else if (!upgradedPreload) {
-            engine.navigate(url, HiddenLoadPurpose.DISPLAY)
+            loadChapter(url, HiddenLoadPurpose.DISPLAY)
         }
     }
 
     private fun resetForNewBook() {
+        cancelTocFetch()
         chapterToc = emptyList()
         bookTocBookKey = ""
         bookProgressChapters = emptyList()
@@ -278,16 +388,18 @@ class ReaderController(
 
     private fun showBookLoadingPlaceholder(url: String) {
         binding.readerRecyclerView.setBackgroundColor(adapter.currentPalette().background)
+        placeholderUrl = url
         adapter.setBlocks(listOf(ReaderBlock.Paragraph(chapterUrl = url, html = "<i>Loading book…</i>")))
     }
 
     private fun displayCachedChapter(chapter: CachedChapter, fragmentOverride: String? = null) {
+        flushProgress()
         state.currentUrl = chapter.url
         state.currentTitle = chapter.title.ifBlank { state.currentTitle }
-        // Only trust the cached prev/next when present; otherwise resolve from the book TOC.
+        // Store raw DOM prev/next links; resolve against official TOC on read.
+        prevChapterUrl = chapter.prevUrl
+        nextChapterUrl = chapter.nextUrl
         val (resolvedPrev, resolvedNext) = resolveAdjacent(chapter.url, chapter.prevUrl, chapter.nextUrl)
-        prevChapterUrl = resolvedPrev
-        nextChapterUrl = resolvedNext
 
         // Use the chapter URL (not just the origin) as the base so relative links like
         // ch01.html and images/fig1.png resolve inside /library/view/<book>/<isbn>/.
@@ -298,26 +410,22 @@ class ReaderController(
         isAppendingChapter = false
         isPrependingChapter = false
 
-        val blocks = ChapterHtmlParser.parse(
-            chapterUrl = baseUrl,
-            chapterTitle = state.currentTitle,
-            rawHtml = chapter.html,
-            includeChapterMarker = true
-        )
+        val blocks = blocksFor(chapter, baseUrl, state.currentTitle)
         binding.readerRecyclerView.setBackgroundColor(adapter.currentPalette().background)
+        placeholderUrl = null
         adapter.setBlocks(blocks)
         setChapterNavLoading(false)
         binding.progressBar.visibility = View.GONE
         navigator.setUiMode(UiMode.READER)
         binding.toolbar.title = state.currentTitle
-        val saved = db.getScrollProgress(chapter.url)
+        val saved = db.getRestorePercent(chapter.url)
         state.currentScrollPercent = saved
         binding.toolbar.subtitle = progressSubtitle(saved)
         db.recordHistory(chapter.url, state.currentTitle, saved)
         prefs.lastUrl = chapter.url
 
         when {
-            !targetFragment.isNullOrBlank() -> scrollToAnchor(baseUrl, targetFragment)
+            !targetFragment.isNullOrBlank() -> scrollToAnchor(baseUrl, targetFragment, fallbackToChapterStart = true)
             skipNextRestoreScroll -> {
                 skipNextRestoreScroll = false
                 layoutManager.scrollToPositionWithOffset(0, 0)
@@ -333,14 +441,18 @@ class ReaderController(
             // chapter now so scrolling forward rolls over without bouncing back first.
             checkContinuousChapterBoundary(allowAppend = true, allowPrepend = false)
         }
-        loadBookTocIfNeeded(chapter.url)
+        loadBookTocIfNeeded(chapter.url, userRequested = showTocWhenLoaded)
+        if (showTocWhenLoaded && !tocGate.isPending) {
+            showTocWhenLoaded = false
+            openTocSheet()
+        }
         updateChapterNavVisibility(chapter.url)
         updateBookProgressBar(chapter.url, saved)
         navigator.updateBookmarkIcon()
-        prefetchSurroundingChapters(chapter.url, resolvedPrev, resolvedNext)
+        prefetchAroundCurrent()
     }
 
-    private fun loadBookTocIfNeeded(chapterUrl: String) {
+    private fun loadBookTocIfNeeded(chapterUrl: String, userRequested: Boolean = false) {
         val bookKey = extractBookKey(chapterUrl)
         if (!bookKey.contains("/library/view/") || bookKey == bookTocBookKey) return
         // Hydrate the persisted TOC immediately so the book progress bar and TOC never
@@ -348,14 +460,54 @@ class ReaderController(
         db.getBookToc(bookKey)?.let { cachedTocJson ->
             onBookTocFetched(cachedTocJson, persist = false)
         }
-        if (bookKey == bookTocBookKey) return
+        if (bookKey == bookTocBookKey || !tocGate.begin(bookKey, userRequested)) return
+        tocFetchUrl = chapterUrl
         // Give the passive TOC observer a head start; then fall back to a single read-only
         // GET if the page didn't request /table-of-contents/ on its own.
-        engine.postDelayed(TOC_FALLBACK_DELAY_MS) {
-            if (isReading && bookTocBookKey != bookKey) {
-                engine.evaluate(ReaderScriptInjector.buildFetchBookTocScript(chapterUrl))
-            }
+        scheduleTocFetch(TOC_FALLBACK_DELAY_MS)
+    }
+
+    private fun scheduleTocFetch(delayMs: Long) {
+        tocFetchSent = false
+        handler.removeCallbacks(tocFetchRunnable)
+        handler.removeCallbacks(tocTimeoutRunnable)
+        handler.postDelayed(tocFetchRunnable, delayMs)
+    }
+
+    /** The engine page couldn't fetch the TOC of [bookKey]. */
+    fun onBookTocFailed(bookKey: String) {
+        if (tocGate.pendingBookKey != bookKey || !tocFetchSent) return
+        retryOrGiveUpToc(bookKey)
+    }
+
+    private fun retryOrGiveUpToc(bookKey: String) {
+        if (tocGate.retryAfterFailure(bookKey)) {
+            scheduleTocFetch(TOC_RETRY_DELAY_MS)
+        } else {
+            tocGate.giveUp()
+            finishTocFetch()
         }
+    }
+
+    private fun cancelTocFetch() {
+        handler.removeCallbacks(tocFetchRunnable)
+        handler.removeCallbacks(tocTimeoutRunnable)
+        tocGate.reset()
+        showTocWhenLoaded = false
+    }
+
+    /** The TOC arrived or we gave up: open it if requested and resume background loading. */
+    private fun finishTocFetch() {
+        val openSheet = showTocWhenLoaded
+        cancelTocFetch()
+        if (!isReading) return
+        if (isChapterNavLoading) {
+            showTocWhenLoaded = openSheet
+            return
+        }
+        if (openSheet) openTocSheet()
+        checkContinuousChapterBoundary(allowAppend = true, allowPrepend = false)
+        prefetchAroundCurrent()
     }
 
     // endregion
@@ -379,10 +531,19 @@ class ReaderController(
         }
     }
 
-    private fun scrollToAnchor(chapterUrl: String, anchorId: String) {
-        val pos = adapter.findAnchorPosition(chapterUrl, anchorId)
+    private fun scrollToAnchor(
+        chapterUrl: String,
+        anchorId: String,
+        fallbackToChapterStart: Boolean = false
+    ) {
+        val pos = adapter.findAnchorPosition(chapterUrl, anchorId, restrictToChapter = fallbackToChapterStart)
         if (pos >= 0) {
             layoutManager.scrollToPositionWithOffset(pos, activity.dp(24f))
+            return
+        }
+        if (fallbackToChapterStart) {
+            val start = adapter.findChapterStartPosition(chapterUrl)
+            layoutManager.scrollToPositionWithOffset(if (start >= 0) start else 0, 0)
         }
     }
 
@@ -391,7 +552,7 @@ class ReaderController(
     // region Continuous scrolling
 
     private fun onReaderScrolled(dy: Int) {
-        if (!isReading || adapter.itemCount == 0) return
+        if (!isReading || placeholderUrl != null || adapter.itemCount == 0) return
         val firstVisible = layoutManager.findFirstVisibleItemPosition()
         val lastVisible = layoutManager.findLastVisibleItemPosition()
         if (firstVisible == RecyclerView.NO_POSITION || lastVisible == RecyclerView.NO_POSITION) return
@@ -416,7 +577,9 @@ class ReaderController(
             state.currentScrollPercent = chapterPct
             binding.toolbar.subtitle = progressSubtitle(chapterPct)
             updateBookProgressBar(state.currentUrl, chapterPct)
-            db.updateScrollProgress(state.currentUrl, chapterPct)
+            if (pendingProgress.record(state.currentUrl, chapterPct)) {
+                handler.postDelayed(saveProgressRunnable, PROGRESS_SAVE_DELAY_MS)
+            }
         }
 
         // Direction-gated continuous inter-chapter scrolling (handles dy == 0 edge cases too).
@@ -427,7 +590,7 @@ class ReaderController(
     }
 
     private fun checkContinuousChapterBoundary(allowAppend: Boolean, allowPrepend: Boolean) {
-        if (!isReading) return
+        if (!isReading || placeholderUrl != null) return
         val total = adapter.itemCount
         if (total == 0) return
         val firstVisible = layoutManager.findFirstVisibleItemPosition()
@@ -446,9 +609,10 @@ class ReaderController(
         if (allowAppend && !isAppendingChapter) {
             val nearBottom = lastVisible >= total - 3 || !rv.canScrollVertically(1)
             if (nearBottom) {
-                adapter.lastChapterUrl()?.takeIf { it.isNotBlank() }?.let {
+                val handled = adapter.lastChapterUrl()?.takeIf { it.isNotBlank() }?.let {
                     requestAdjacentChapter(it, isNext = true)
-                }
+                } ?: false
+                if (handled) return
             }
         }
         if (allowPrepend && !isPrependingChapter) {
@@ -461,45 +625,71 @@ class ReaderController(
         }
     }
 
-    /** Appends (or prepends) the chapter after (or before) [anchorUrl], from cache or via the engine. */
-    private fun requestAdjacentChapter(anchorUrl: String, isNext: Boolean) {
-        if (!isReading) return
+    /**
+     * Appends (or prepends) the chapter after (or before) [anchorUrl], from cache or via the engine.
+     * Returns true if work was started or completed, false if there was nothing to load.
+     */
+    private fun requestAdjacentChapter(anchorUrl: String, isNext: Boolean): Boolean {
+        if (!isReading || isEngineReserved()) return false
+        // Do not let scrolling cancel a user-initiated DISPLAY load or a competing adjacent load.
+        val active = engine.activePurpose
+        if (active == HiddenLoadPurpose.DISPLAY ||
+            active == HiddenLoadPurpose.APPEND ||
+            active == HiddenLoadPurpose.PREPEND
+        ) {
+            return false
+        }
         val anchorKey = normalizeCacheKey(anchorUrl)
-        val anchorCached = chapterCache[anchorKey]
         val delta = if (isNext) +1 else -1
-        val domAdjacent = if (isNext) nextChapterUrl else prevChapterUrl
-        val rawTarget = (if (isNext) anchorCached?.nextUrl else anchorCached?.prevUrl)
-            ?.takeIf { normalizeCacheKey(it) != anchorKey }.orEmpty()
-            .ifBlank { findAdjacentTocUrl(anchorKey, delta) }
-            .ifBlank {
-                if (anchorKey == normalizeCacheKey(state.currentUrl)) {
-                    domAdjacent.takeIf { normalizeCacheKey(it) != anchorKey }.orEmpty()
-                } else ""
+        val domCandidate = if (isNext) {
+            chapterCache.linksFor(anchorKey).second.ifBlank {
+                if (anchorKey == normalizeCacheKey(state.currentUrl)) nextChapterUrl else ""
             }
+        } else {
+            chapterCache.linksFor(anchorKey).first.ifBlank {
+                if (anchorKey == normalizeCacheKey(state.currentUrl)) prevChapterUrl else ""
+            }
+        }
+        val rawTarget = ReaderSessionController.resolveAdjacentChapterUrl(
+            currentUrl = anchorKey,
+            delta = delta,
+            toc = chapterToc,
+            domCandidate = domCandidate,
+            hasOfficialToc = hasOfficialTocFor(anchorKey),
+            activeOrigin = prefs.lastOreillyOrigin
+        )
         val targetKey = normalizeCacheKey(rawTarget)
+        if (targetKey.isBlank() || targetKey == anchorKey || adapter.hasChapter(targetKey)) {
+            setAdjacentLoading(isNext, false)
+            return false
+        }
+
         Log.d(
             HiddenEngine.TAG,
             "continuousReq isNext=$isNext anchor=$anchorKey target=$targetKey cached=${chapterCache.containsKey(targetKey)} has=${adapter.hasChapter(targetKey)} activePurpose=${engine.activePurpose} activeUrl=${engine.activeUrl}"
         )
-        if (targetKey.isBlank() || targetKey == anchorKey || adapter.hasChapter(targetKey)) {
-            setAdjacentLoading(isNext, false)
-            return
-        }
-
         val cached = chapterCache[targetKey]
+        if (cached == null && tocGate.isPending) {
+            // finishTocFetch() re-checks the boundary.
+            setAdjacentLoading(isNext, false)
+            return false
+        }
         if (cached != null) {
             setAdjacentLoading(isNext, true)
             if (isNext) appendChapter(cached) else prependChapter(cached)
-            val adjPrev = cached.prevUrl.ifBlank { findAdjacentTocUrl(targetKey, -1) }
-            val adjNext = cached.nextUrl.ifBlank { findAdjacentTocUrl(targetKey, +1) }
-            prefetchSurroundingChapters(targetKey, adjPrev, adjNext)
+            prefetchAroundCurrent()
+            return true
         } else {
             val purpose = if (isNext) HiddenLoadPurpose.APPEND else HiddenLoadPurpose.PREPEND
             setAdjacentLoading(isNext, true)
             // If the engine is already preloading this exact chapter, just upgrade its purpose.
-            if (engine.upgradeActivePreloadTo(purpose, targetKey)) return
-            engine.begin(purpose, targetKey)
-            engine.navigate(targetKey, purpose)
+            if (engine.upgradeActivePreloadTo(purpose, targetKey)) {
+                engine.activeToken?.let { scheduleRequestTimeout(it, purpose) }
+                return true
+            }
+            beginEngineLoad(purpose, targetKey)
+            loadChapter(targetKey, purpose)
+            return true
         }
     }
 
@@ -519,9 +709,10 @@ class ReaderController(
         val key = normalizeCacheKey(chapter.url)
         if (adapter.hasChapter(key)) return
         // Keep the user's visual position stable while content is inserted above it.
+        // scrollToPositionWithOffset measures from after paddingTop, so subtract it here.
         val firstVisible = layoutManager.findFirstVisibleItemPosition()
         val topOffset = if (firstVisible != RecyclerView.NO_POSITION) {
-            layoutManager.findViewByPosition(firstVisible)?.top ?: 0
+            (layoutManager.findViewByPosition(firstVisible)?.top ?: 0) - binding.readerRecyclerView.paddingTop
         } else 0
         val blocks = parseChapterBlocks(key, chapter)
         adapter.prependBlocks(blocks)
@@ -531,61 +722,93 @@ class ReaderController(
     }
 
     private fun parseChapterBlocks(key: String, chapter: CachedChapter): List<ReaderBlock> =
+        blocksFor(chapter, key, chapter.title)
+
+    private fun blocksFor(chapter: CachedChapter, url: String, title: String): List<ReaderBlock> =
+        chapterCache.parsedFor(chapter, url, title)
+            ?: Perf.time("parse chapter (UI)") { parse(chapter, url, title) }
+
+    private fun parse(chapter: CachedChapter, url: String, title: String): List<ReaderBlock> =
         ChapterHtmlParser.parse(
-            chapterUrl = key,
-            chapterTitle = chapter.title,
+            chapterUrl = url,
+            chapterTitle = title,
             rawHtml = chapter.html,
             includeChapterMarker = true
         )
 
+    /** Parses a preloaded chapter off the UI thread so turning to it doesn't stall. */
+    private fun parseAhead(chapter: CachedChapter) {
+        // Without its own title the chapter is shown under another one: parse it then.
+        if (chapter.title.isBlank() || parseExecutor.isShutdown) return
+        val url = normalizeCacheKey(chapter.url)
+        parseExecutor.execute {
+            runCatching { parse(chapter, url, chapter.title) }
+                .onSuccess { blocks ->
+                    handler.post { chapterCache.attachParsed(chapter, url, chapter.title, blocks) }
+                }
+                .onFailure { Log.w(HiddenEngine.TAG, "Failed to parse chapter ahead", it) }
+        }
+    }
+
+    /** Writes the latest scroll position now, before anything reads or replaces it. */
+    fun flushProgress() {
+        handler.removeCallbacks(saveProgressRunnable)
+        pendingProgress.take()?.let { (url, percent) -> db.updateScrollProgress(url, percent) }
+    }
+
     private fun onActiveChapterChanged(url: String, title: String, percent: Int) {
         if (!isReading || url.isBlank()) return
+        flushProgress()
         val key = normalizeCacheKey(url)
         state.currentUrl = key
         if (title.isNotBlank()) state.currentTitle = title
         state.currentScrollPercent = percent
 
-        val cached = chapterCache[key]
-        val (resolvedPrev, resolvedNext) = resolveAdjacent(key, cached?.prevUrl.orEmpty(), cached?.nextUrl.orEmpty())
-        prevChapterUrl = resolvedPrev
-        nextChapterUrl = resolvedNext
+        val (domPrev, domNext) = chapterCache.linksFor(key)
+        prevChapterUrl = domPrev
+        nextChapterUrl = domNext
 
         binding.toolbar.title = state.currentTitle
         binding.toolbar.subtitle = progressSubtitle(percent)
         prefs.lastUrl = key
         db.recordHistory(key, state.currentTitle, percent)
+        loadBookTocIfNeeded(key)
         updateChapterNavVisibility(key)
         updateBookProgressBar(key, percent)
         navigator.updateBookmarkIcon()
-        prefetchSurroundingChapters(key, resolvedPrev, resolvedNext)
+        prefetchAroundCurrent()
     }
 
     // endregion
 
     // region Prefetching
 
-    private fun prefetchSurroundingChapters(currentChapterUrl: String, prevUrl: String, nextUrl: String) {
-        val candidates = linkedSetOf<String>()
-        if (nextUrl.isNotBlank()) candidates.add(nextUrl)
-        if (prevUrl.isNotBlank()) candidates.add(prevUrl)
+    /**
+     * Preloads the neighbours of the chapter being read. The cache only holds that chapter and
+     * those two, so loading around any other chapter would evict one of them.
+     */
+    private fun prefetchAroundCurrent() {
+        val current = state.currentUrl
+        if (current.isBlank()) return
+        val (domPrev, domNext) = chapterCache.linksFor(current)
+        val (prev, next) = resolveAdjacent(current, domPrev, domNext)
+        preloadQueue.clear()
+        // Touch the three we want, current last, so anything else is evicted first.
+        listOf(prev, next, current).forEach { chapterCache[it] }
 
-        // Also look ahead up to 3 more top-level chapters from the book's TOC.
-        val topLevel = chapterToc.filterNot { it.isSub }.map { normalizeCacheKey(it.url) }.distinct()
-        val idx = topLevel.indexOf(normalizeCacheKey(currentChapterUrl))
-        if (idx >= 0) {
-            for (offset in 1..PREFETCH_LOOKAHEAD) {
-                topLevel.getOrNull(idx + offset)?.let(candidates::add)
+        val activeOrigin = prefs.lastOreillyOrigin
+        val currentCanonical = ReaderSessionController.canonicalChapterKey(current)
+        val activeCanonical = engine.activeUrl?.let(ReaderSessionController::canonicalChapterKey)
+        for (target in listOf(next, prev)) {
+            val normalized = normalizeCacheKey(target)
+            val key = if (activeOrigin.isNotBlank()) {
+                ReaderSessionController.rewriteToActiveOrigin(normalized, activeOrigin)
+            } else {
+                normalized
             }
-        }
-
-        val currentKey = normalizeCacheKey(currentChapterUrl)
-        candidates.forEach { target ->
-            val key = normalizeCacheKey(target)
-            if (key.isNotBlank() &&
-                key != currentKey &&
-                !chapterCache.containsKey(key) &&
-                key != engine.activeUrl &&
-                !preloadQueue.contains(key)
+            val keyCanonical = ReaderSessionController.canonicalChapterKey(key)
+            if (key.isNotBlank() && keyCanonical != currentCanonical && keyCanonical != activeCanonical &&
+                !chapterCache.containsKey(key)
             ) {
                 preloadQueue.addLast(key)
             }
@@ -593,15 +816,212 @@ class ReaderController(
         pumpPreloadQueue()
     }
 
+    private fun isNeighbourOfCurrent(url: String): Boolean {
+        val (domPrev, domNext) = chapterCache.linksFor(state.currentUrl)
+        val (prev, next) = resolveAdjacent(state.currentUrl, domPrev, domNext)
+        val wanted = ReaderSessionController.canonicalChapterKey(url)
+        return listOf(prev, next).any { ReaderSessionController.canonicalChapterKey(it) == wanted }
+    }
+
     private fun pumpPreloadQueue() {
-        if (!isReading || engine.isBusy) return
+        if (!isReading || engine.isBusy || tocGate.isPending || isEngineReserved()) return
+        if (verifying != null || fastFetch.isPaused(SystemClock.elapsedRealtime())) return
+        if (startVerification()) return
         while (preloadQueue.isNotEmpty()) {
             val nextKey = preloadQueue.removeFirst()
             if (chapterCache.containsKey(nextKey)) continue
-            engine.begin(HiddenLoadPurpose.PRELOAD, nextKey)
-            engine.navigate(nextKey, HiddenLoadPurpose.PRELOAD)
+            beginEngineLoad(HiddenLoadPurpose.PRELOAD, nextKey)
+            loadChapter(nextKey, HiddenLoadPurpose.PRELOAD)
             return
         }
+    }
+
+    // endregion
+
+    // region Raw-file fetching
+
+    /** Loads [url] for the active request: by fetching its file if the book allows, else by navigating. */
+    private fun loadChapter(url: String, purpose: HiddenLoadPurpose) {
+        loadStartedAt = SystemClock.elapsedRealtime()
+        val token = engine.activeToken
+        // A TOC subsection's #fragment must not end up in the chapter's stored URL.
+        val target = normalizeCacheKey(url)
+        val apiPath = FastChapterFetch.filesApiPath(target)
+        val bookId = ReaderSessionController.bookIdentity(target)
+        val navigateOnly = target == navigateOnlyUrl
+        if (navigateOnly) navigateOnlyUrl = ""
+        if (token == null || apiPath == null || navigateOnly || !prefs.fastChapterFetchEnabled ||
+            !fastFetch.isTrusted(bookId) || fastFetch.isPaused(loadStartedAt) ||
+            !isInOfficialToc(target) || !isEngineOnChapterOf(target)
+        ) {
+            fastFetch.distrust(bookId)
+            engine.navigate(target, purpose)
+            return
+        }
+        val fallback = Runnable { fallBackToNavigation(token, target, "timed out") }
+        fetchFallbackRunnable = fallback
+        handler.postDelayed(fallback, FAST_FETCH_TIMEOUT_MS)
+        engine.evaluate(ReaderScriptInjector.buildFetchChapterScript(target, apiPath, token))
+    }
+
+    private fun fallBackToNavigation(token: Long, url: String, reason: String, countFailure: Boolean = true) {
+        cancelFetchFallback()
+        if (engine.activeToken != token) return
+        Log.w(HiddenEngine.TAG, "Chapter fetch failed ($reason); navigating to $url")
+        val bookId = ReaderSessionController.bookIdentity(url)
+        if (countFailure) fastFetch.recordFailure(bookId)
+        fastFetch.distrust(bookId)
+        engine.navigate(url, engine.activePurpose)
+    }
+
+    private fun cancelFetchFallback() {
+        fetchFallbackRunnable?.let(handler::removeCallbacks)
+        fetchFallbackRunnable = null
+    }
+
+    /** True if the engine page is a chapter of the same book and origin as [url]. */
+    private fun isEngineOnChapterOf(url: String): Boolean {
+        val page = engine.pageUrl
+        return FastChapterFetch.filesApiPath(page) != null &&
+            UrlUtils.hostOf(page) == UrlUtils.hostOf(url) &&
+            ReaderSessionController.bookIdentity(page) == ReaderSessionController.bookIdentity(url)
+    }
+
+    private fun tocEntryFor(url: String): TocEntry? {
+        val key = ReaderSessionController.canonicalChapterKey(url)
+        return chapterToc.firstOrNull { ReaderSessionController.canonicalChapterKey(it.url) == key }
+    }
+
+    private fun isInOfficialToc(url: String): Boolean = hasOfficialTocFor(url) && tocEntryFor(url) != null
+
+    /** Fetches the chapter the engine is on, to check that fetching this book gives the same result. */
+    private fun startVerification(): Boolean {
+        if (!prefs.fastChapterFetchEnabled) return false
+        val reference = navigatedChapter ?: return false
+        val bookId = ReaderSessionController.bookIdentity(reference.url)
+        if (!fastFetch.needsVerification(bookId) || !isInOfficialToc(reference.url)) return false
+        if (!isEngineOnChapterOf(reference.url) || ReaderSessionController.canonicalChapterKey(engine.pageUrl) !=
+            ReaderSessionController.canonicalChapterKey(reference.url)
+        ) return false
+        // Fetched chapters carry no page links, so a page outside the TOC would be skipped.
+        if (FastChapterFetch.linksUnlistedPage(reference, chapterToc.map { it.url })) {
+            fastFetch.reject(bookId)
+            navigatedChapter = null
+            return false
+        }
+        val apiPath = FastChapterFetch.filesApiPath(reference.url) ?: return false
+        val wait = verifyNotBefore - SystemClock.elapsedRealtime()
+        if (wait > 0) {
+            // Preloading waits too: navigating now would replace the page to be checked.
+            handler.removeCallbacks(delayedPumpRunnable)
+            handler.postDelayed(delayedPumpRunnable, wait)
+            return true
+        }
+        // Negative, so it can never match an engine request token.
+        verifyToken = minOf(verifyToken, 0L) - 1
+        verifying = reference
+        handler.postDelayed(verifyTimeoutRunnable, FAST_FETCH_TIMEOUT_MS)
+        engine.evaluate(ReaderScriptInjector.buildFetchChapterScript(reference.url, apiPath, verifyToken))
+        return true
+    }
+
+    private fun recordCheckFailure(bookId: String) {
+        fastFetch.recordFailure(bookId)
+        verifyNotBefore = SystemClock.elapsedRealtime() + VERIFY_RETRY_DELAY_MS
+    }
+
+    private fun endVerification() {
+        if (verifying == null) return
+        handler.removeCallbacks(verifyTimeoutRunnable)
+        verifying?.let {
+            // Once the book is decided, the reference copy isn't needed.
+            if (!fastFetch.needsVerification(ReaderSessionController.bookIdentity(it.url))) navigatedChapter = null
+        }
+        verifying = null
+        handler.post { pumpPreloadQueue() }
+    }
+
+    private fun finishVerification(reference: CachedChapter, result: FetchedChapterResult, rawJson: String) {
+        handler.removeCallbacks(verifyTimeoutRunnable)
+        val bookId = ReaderSessionController.bookIdentity(reference.url)
+        val signature = FastChapterFetch.signature(result.marked, result.sheets)
+        if (result.failed) {
+            when {
+                FastChapterFetch.isThrottled(result.status) -> fastFetch.pause(SystemClock.elapsedRealtime())
+                result.retryable || FastChapterFetch.isTransient(result.status) -> recordCheckFailure(bookId)
+                else -> fastFetch.reject(bookId)
+            }
+            Log.w(HiddenEngine.TAG, "Chapter fetch check failed for $bookId: ${result.error}")
+            endVerification()
+        } else if (signature == null || parseExecutor.isShutdown) {
+            fastFetch.reject(bookId)
+            endVerification()
+        } else {
+            // Parsing two chapters is too slow for the UI thread.
+            val token = verifyToken
+            val excerpts = Perf.enabled
+            parseExecutor.execute {
+                val difference = runCatching {
+                    val fetched = EnginePayloads.parseChapter(rawJson).toCachedChapter()
+                    FastChapterFetch.firstDifference(reference, fetched, excerpts)
+                }.getOrElse { it.toString() }
+                handler.post {
+                    // A navigation meanwhile ended this check.
+                    if (verifying !== reference || verifyToken != token) return@post
+                    if (difference == null) {
+                        Log.d(HiddenEngine.TAG, "Chapter fetch enabled for $bookId")
+                        fastFetch.trust(bookId, signature)
+                    } else {
+                        Log.w(HiddenEngine.TAG, "Chapter fetch differs for $bookId, $difference")
+                        fastFetch.reject(bookId)
+                    }
+                    endVerification()
+                }
+            }
+        }
+    }
+
+    /** A raw-file fetch finished, either for the active request or for a verification. */
+    fun onChapterFetched(rawJson: String) {
+        runCatching {
+            val result = EnginePayloads.parseFetchResult(rawJson)
+            val reference = verifying
+            if (reference != null && result.token == verifyToken) {
+                finishVerification(reference, result, rawJson)
+                return
+            }
+            if (result.token != engine.activeToken || fetchFallbackRunnable == null) return
+            val url = engine.activeUrl ?: return
+            val bookId = ReaderSessionController.bookIdentity(url)
+            if (result.failed && FastChapterFetch.isThrottled(result.status)) {
+                fastFetch.pause(SystemClock.elapsedRealtime())
+                preloadQueue.clear()
+                // Only a chapter the user is waiting for is worth another request now.
+                if (engine.activePurpose == HiddenLoadPurpose.PRELOAD) {
+                    cancelFetchFallback()
+                    cancelRequestTimeout()
+                    engine.clearRequest()
+                    return
+                }
+            }
+            if (result.failed) {
+                val throttled = FastChapterFetch.isThrottled(result.status)
+                fallBackToNavigation(result.token, url, result.error, countFailure = !throttled)
+                return
+            }
+            val signature = FastChapterFetch.signature(result.marked, result.sheets)
+            if (signature == null || !fastFetch.knowsSheets(bookId, signature)) {
+                fallBackToNavigation(result.token, url, "unlike the checked chapter", countFailure = false)
+                return
+            }
+            cancelFetchFallback()
+            fastFetch.recordSuccess(bookId)
+            // Prev/next stay blank: the official TOC supplies them.
+            val payload = EnginePayloads.parseChapter(rawJson)
+            val title = ChapterHtmlParser.cleanChapterTitle(tocEntryFor(url)?.title.orEmpty())
+            Perf.report("chapter load (fetch)", SystemClock.elapsedRealtime() - loadStartedAt)
+            handleChapter(payload.copy(title = title))
+        }.onFailure { Log.w(HiddenEngine.TAG, "Failed to handle fetched chapter", it) }
     }
 
     // endregion
@@ -611,93 +1031,113 @@ class ReaderController(
     /** The engine extracted a chapter from the page it loaded. */
     fun onChapterExtracted(rawJson: String) {
         runCatching {
-            val payload = EnginePayloads.parseChapter(rawJson)
-            val url = payload.url
-            val key = normalizeCacheKey(url)
-            val requestedKey = engine.activeUrl
-            val purpose = if (isReading) engine.activePurpose else HiddenLoadPurpose.DISPLAY
-            val isSilent = purpose != HiddenLoadPurpose.DISPLAY
-            val title = payload.title.ifBlank { if (isSilent) "" else state.currentTitle }
-
-            // Reject stale extractions from a previously loaded book or chapter so we never
-            // display or cache the wrong chapter under the newly requested URL.
-            val sameBookAsRequested = engine.session.canAliasUnderRequestedKey(url)
-            if (purpose == HiddenLoadPurpose.DISPLAY && !engine.session.shouldAcceptDisplayExtraction(url)) {
-                return
-            }
-            val isBackground = purpose == HiddenLoadPurpose.APPEND ||
-                purpose == HiddenLoadPurpose.PREPEND ||
-                purpose == HiddenLoadPurpose.PRELOAD
-            if (isBackground && !engine.session.shouldAcceptBackgroundExtraction(url)) {
-                return
-            }
-
-            if (!isSilent) {
-                prevChapterUrl = payload.prevUrl
-                nextChapterUrl = payload.nextUrl
-            }
-
-            val hasOfficialTocForBook = bookProgressChapters.isNotEmpty() && extractBookKey(url) == bookTocBookKey
-            if (!hasOfficialTocForBook && payload.toc.isNotEmpty() && (!isSilent || chapterToc.isEmpty())) {
-                chapterToc = payload.toc
-            }
-
-            if (payload.html.isBlank()) {
-                engine.clearRequest()
-                if (isSilent) {
-                    when (purpose) {
-                        HiddenLoadPurpose.APPEND -> isAppendingChapter = false
-                        HiddenLoadPurpose.PREPEND -> isPrependingChapter = false
-                        else -> Unit
-                    }
-                    pumpPreloadQueue()
-                } else {
-                    setChapterNavLoading(false)
-                    binding.progressBar.visibility = View.GONE
-                }
-                return
-            }
-
-            val chapter = payload.toCachedChapter(titleOverride = title)
-            chapterCache[key] = chapter
-            if (!requestedKey.isNullOrBlank() && requestedKey != key && sameBookAsRequested) {
-                chapterCache[requestedKey] = chapter
-            }
-            when (purpose) {
-                HiddenLoadPurpose.APPEND -> {
-                    engine.clearRequest()
-                    appendChapter(chapter)
-                    val nextOfNext = chapter.nextUrl.ifBlank { findAdjacentTocUrl(key, +1) }
-                    prefetchSurroundingChapters(key, chapter.prevUrl, nextOfNext)
-                }
-                HiddenLoadPurpose.PREPEND -> {
-                    engine.clearRequest()
-                    prependChapter(chapter)
-                    val prevOfPrev = chapter.prevUrl.ifBlank { findAdjacentTocUrl(key, -1) }
-                    prefetchSurroundingChapters(key, prevOfPrev, chapter.nextUrl)
-                }
-                HiddenLoadPurpose.PRELOAD -> {
-                    engine.clearRequest()
-                    pumpPreloadQueue()
-                }
-                HiddenLoadPurpose.IDLE -> {
-                    // Duplicate/late extraction from a background load — cache only, never yank the reader.
-                }
-                HiddenLoadPurpose.DISPLAY -> {
-                    engine.clearRequest()
-                    displayCachedChapter(chapter)
-                }
-            }
+            val payload = Perf.time("decode chapter JSON (UI)") { EnginePayloads.parseChapter(rawJson) }
+            handleChapter(payload, navigated = true)
         }.onFailure { Log.w(HiddenEngine.TAG, "Failed to handle extracted chapter", it) }
+    }
+
+    private fun handleChapter(payload: ChapterPayload, navigated: Boolean = false) {
+        val url = payload.url
+        val key = normalizeCacheKey(url)
+        val purpose = if (isReading) engine.activePurpose else HiddenLoadPurpose.DISPLAY
+        val isSilent = purpose != HiddenLoadPurpose.DISPLAY
+        val title = payload.title.ifBlank { if (isSilent) "" else state.currentTitle }
+
+        // Reject stale extractions from a previously loaded book or chapter so we never
+        // display or cache the wrong chapter under the newly requested URL.
+        if (purpose == HiddenLoadPurpose.DISPLAY && !engine.session.shouldAcceptDisplayExtraction(url)) {
+            return
+        }
+        val isBackground = purpose == HiddenLoadPurpose.APPEND ||
+            purpose == HiddenLoadPurpose.PREPEND ||
+            purpose == HiddenLoadPurpose.PRELOAD
+        if (isBackground && !engine.session.shouldAcceptBackgroundExtraction(url)) {
+            return
+        }
+
+        // Drop unsolicited/late IDLE extractions instead of letting them overwrite cached entries or TOC.
+        if (purpose == HiddenLoadPurpose.IDLE) {
+            Log.d(HiddenEngine.TAG, "Dropping IDLE extraction for $url")
+            return
+        }
+
+        if (payload.html.isBlank()) {
+            cancelRequestTimeout()
+            engine.clearRequest()
+            if (isSilent) {
+                when (purpose) {
+                    HiddenLoadPurpose.APPEND -> isAppendingChapter = false
+                    HiddenLoadPurpose.PREPEND -> isPrependingChapter = false
+                    else -> Unit
+                }
+                pumpPreloadQueue()
+            } else {
+                skipNextRestoreScroll = false
+                setChapterNavLoading(false)
+                binding.progressBar.visibility = View.GONE
+                Toast.makeText(activity, "Chapter content was empty. Tap again to retry.", Toast.LENGTH_SHORT).show()
+            }
+            return
+        }
+
+        if (!isSilent) {
+            prevChapterUrl = payload.prevUrl
+            nextChapterUrl = payload.nextUrl
+        }
+
+        if (!hasOfficialTocFor(url) && payload.toc.isNotEmpty() && (!isSilent || chapterToc.isEmpty())) {
+            chapterToc = payload.toc
+        }
+
+        // A preload the reader has moved away from would push a neighbour out of the cache.
+        if (purpose == HiddenLoadPurpose.PRELOAD && !isNeighbourOfCurrent(key)) {
+            cancelRequestTimeout()
+            engine.clearRequest()
+            pumpPreloadQueue()
+            return
+        }
+
+        val chapter = payload.toCachedChapter(titleOverride = title)
+        if (navigated) {
+            if (prefs.fastChapterFetchEnabled && fastFetch.needsVerification(ReaderSessionController.bookIdentity(url))) {
+                navigatedChapter = chapter
+            }
+            Perf.report("chapter load (navigate)", SystemClock.elapsedRealtime() - loadStartedAt)
+        }
+        chapterCache[key] = chapter
+        cancelRequestTimeout()
+        when (purpose) {
+            HiddenLoadPurpose.APPEND -> {
+                engine.clearRequest()
+                appendChapter(chapter)
+                prefetchAroundCurrent()
+            }
+            HiddenLoadPurpose.PREPEND -> {
+                engine.clearRequest()
+                prependChapter(chapter)
+                prefetchAroundCurrent()
+            }
+            HiddenLoadPurpose.PRELOAD -> {
+                engine.clearRequest()
+                parseAhead(chapter)
+                pumpPreloadQueue()
+            }
+            HiddenLoadPurpose.IDLE -> Unit
+            HiddenLoadPurpose.DISPLAY -> {
+                engine.clearRequest()
+                displayCachedChapter(chapter)
+            }
+        }
     }
 
     /** A chapter was fetched in the background without navigating the engine. */
     fun onChapterPrefetched(rawJson: String) {
         runCatching {
-            val payload = EnginePayloads.parseChapter(rawJson)
+            val payload = Perf.time("decode chapter JSON (UI)") { EnginePayloads.parseChapter(rawJson) }
             if (payload.url.isBlank() || payload.failed || payload.html.isBlank()) return
             val chapter = payload.toCachedChapter()
             chapterCache[normalizeCacheKey(payload.url)] = chapter
+            parseAhead(chapter)
             if (chapter.url == state.currentUrl) {
                 updateChapterNavVisibility(state.currentUrl)
             }
@@ -716,6 +1156,7 @@ class ReaderController(
             if (!engine.session.shouldApplyBookToc(bookKey, state.currentUrl)) return
             val chapters = payload.chapters
             if (chapters.isEmpty()) return
+            val wasPending = tocGate.pendingBookKey == bookKey
 
             bookTocBookKey = bookKey
             bookProgressChapters = chapters.filter { it.depth == 0 }.ifEmpty { chapters }
@@ -726,24 +1167,35 @@ class ReaderController(
             updateBookProgressBar(state.currentUrl, state.currentScrollPercent)
             if (isReading) {
                 updateChapterNavVisibility(state.currentUrl)
-                checkContinuousChapterBoundary(allowAppend = true, allowPrepend = false)
+                if (!wasPending) checkContinuousChapterBoundary(allowAppend = true, allowPrepend = false)
             }
+            if (wasPending) finishTocFetch()
         }.onFailure { Log.w(HiddenEngine.TAG, "Failed to handle book TOC", it) }
     }
 
-    /** The engine resolved a book overview page to its first chapter. */
-    fun onBookStartUrlResolved(startUrl: String) {
+    /**
+     * The overview page [pageUrl] resolved to its first chapter ([startUrl], blank if none).
+     * Reports from a book the user has since left are ignored: its page can outlive the request.
+     */
+    fun onBookStartUrlResolved(startUrl: String, pageUrl: String) {
         if (engine.activePurpose != HiddenLoadPurpose.DISPLAY) return
+        val requestedUrl = engine.activeUrl.orEmpty()
+        // An overview URL may lack its trailing slash, which the ISBN lookup needs.
+        fun identity(url: String) = ReaderSessionController.bookIdentity(
+            url.substringBefore("#").substringBefore("?").trimEnd('/') + "/"
+        )
+        fun isRequestedBook(url: String) = requestedUrl.isBlank() || identity(url) == identity(requestedUrl)
+        if (!isRequestedBook(pageUrl)) return
         if (startUrl.isNotBlank() && !ReaderSessionController.isBookOverviewUrl(startUrl)) {
-            val requestedKey = engine.activeUrl
-            if (requestedKey.isNullOrBlank() || extractBookKey(startUrl) == extractBookKey(requestedKey)) {
-                navigator.openUrl(startUrl)
-            }
-        } else {
-            engine.clearRequest()
-            binding.progressBar.visibility = View.GONE
-            Toast.makeText(activity, "Couldn't find starting chapter for this book.", Toast.LENGTH_SHORT).show()
+            if (isRequestedBook(startUrl)) navigator.openUrl(startUrl)
+            return
         }
+        cancelRequestTimeout()
+        engine.clearRequest()
+        skipNextRestoreScroll = false
+        setChapterNavLoading(false)
+        binding.progressBar.visibility = View.GONE
+        Toast.makeText(activity, "Couldn't find starting chapter for this book.", Toast.LENGTH_SHORT).show()
     }
 
     /**
@@ -752,6 +1204,7 @@ class ReaderController(
      */
     fun abortBackgroundLoad(sessionLost: Boolean) {
         val purpose = engine.activePurpose
+        cancelRequestTimeout()
         engine.clearRequest()
         when {
             purpose == HiddenLoadPurpose.APPEND -> isAppendingChapter = false
@@ -760,9 +1213,83 @@ class ReaderController(
         }
     }
 
+    /** Clears active loading state after a main-frame WebView error so requests never hang. */
+    fun onMainFrameLoadError() {
+        val purpose = engine.activePurpose
+        if (purpose == HiddenLoadPurpose.IDLE) return
+        cancelRequestTimeout()
+        engine.clearRequest()
+        when (purpose) {
+            HiddenLoadPurpose.APPEND -> isAppendingChapter = false
+            HiddenLoadPurpose.PREPEND -> isPrependingChapter = false
+            HiddenLoadPurpose.PRELOAD -> pumpPreloadQueue()
+            HiddenLoadPurpose.DISPLAY -> {
+                skipNextRestoreScroll = false
+                setChapterNavLoading(false)
+                binding.progressBar.visibility = View.GONE
+            }
+            HiddenLoadPurpose.IDLE -> Unit
+        }
+    }
+
+    /** Removes the current chapter from cache and performs a fresh full-document load. */
+    fun reloadCurrentChapter() {
+        // After a failed book open, retry that book rather than the one before it.
+        val url = placeholderUrl ?: state.currentUrl
+        if (url.isBlank()) return
+        val key = normalizeCacheKey(url)
+        chapterCache.remove(key)
+        preloadQueue.clear()
+        navigateOnlyUrl = key
+        openChapter(key, fragment = null)
+    }
+
     // endregion
 
     // region Nav bar & progress
+
+    private fun beginEngineLoad(purpose: HiddenLoadPurpose, url: String) {
+        cancelRequestTimeout()
+        cancelFetchFallback()
+        // A navigation would kill a verification fetch; it is retried later.
+        endVerification()
+        if (tocGate.isPending && tocFetchSent) scheduleTocFetch(TOC_BUSY_RECHECK_MS)
+        engine.begin(purpose, url)
+        engine.activeToken?.let { scheduleRequestTimeout(it, purpose) }
+    }
+
+    private fun scheduleRequestTimeout(token: Long, purpose: HiddenLoadPurpose) {
+        cancelRequestTimeout()
+        val timeoutMs = if (purpose == HiddenLoadPurpose.DISPLAY) {
+            DISPLAY_REQUEST_TIMEOUT_MS
+        } else {
+            BACKGROUND_REQUEST_TIMEOUT_MS
+        }
+        val runnable = Runnable {
+            val currentPurpose = engine.activePurpose
+            if (!engine.cancelIfTokenMatches(token)) return@Runnable
+            Log.w(HiddenEngine.TAG, "Hidden engine request timed out (token=$token, purpose=$currentPurpose)")
+            when (currentPurpose) {
+                HiddenLoadPurpose.APPEND -> isAppendingChapter = false
+                HiddenLoadPurpose.PREPEND -> isPrependingChapter = false
+                HiddenLoadPurpose.PRELOAD -> pumpPreloadQueue()
+                HiddenLoadPurpose.DISPLAY -> {
+                    skipNextRestoreScroll = false
+                    setChapterNavLoading(false)
+                    binding.progressBar.visibility = View.GONE
+                    Toast.makeText(activity, "Timed out loading chapter. Tap again to retry.", Toast.LENGTH_SHORT).show()
+                }
+                HiddenLoadPurpose.IDLE -> Unit
+            }
+        }
+        requestTimeoutRunnable = runnable
+        handler.postDelayed(runnable, timeoutMs)
+    }
+
+    private fun cancelRequestTimeout() {
+        requestTimeoutRunnable?.let { handler.removeCallbacks(it) }
+        requestTimeoutRunnable = null
+    }
 
     fun setChapterNavLoading(loading: Boolean) {
         handler.removeCallbacks(chapterNavTimeoutRunnable)
@@ -785,13 +1312,12 @@ class ReaderController(
         isLoading = isChapterNavLoading,
         chromeVisible = chrome.readerChromeVisible,
         isFullscreen = chrome.isFullscreen,
-        inReaderMode = isReading
+        inReaderMode = isReading,
+        hasOfficialToc = hasOfficialTocFor(state.currentUrl)
     )
 
     fun updateChapterNavVisibility(url: String) {
         val nav = deriveNavState()
-        prevChapterUrl = nav.prevUrl
-        nextChapterUrl = nav.nextUrl
         binding.chapterNavBar.visibility = if (nav.showNavBar) View.VISIBLE else View.GONE
         binding.btnPrevChapter.isEnabled = nav.canPrev
         binding.btnPrevChapter.alpha = if (nav.canPrev) 1f else 0.4f
@@ -818,20 +1344,35 @@ class ReaderController(
 
     // region Helpers
 
-    /** Prev/next for [chapterUrl]: the given links when usable, else neighbours from the TOC. */
+    private fun hasOfficialTocFor(url: String): Boolean =
+        bookProgressChapters.isNotEmpty() &&
+            bookTocBookKey.isNotBlank() &&
+            ReaderSessionController.bookIdentity(url) == ReaderSessionController.bookIdentity(bookTocBookKey)
+
+    /** Prev/next for [chapterUrl] using the shared TOC-first resolver. */
     private fun resolveAdjacent(chapterUrl: String, prevUrl: String, nextUrl: String): Pair<String, String> {
-        val key = normalizeCacheKey(chapterUrl)
-        val prev = prevUrl.takeIf { it.isNotBlank() && normalizeCacheKey(it) != key }
-            ?: findAdjacentTocUrl(chapterUrl, -1)
-        val next = nextUrl.takeIf { it.isNotBlank() && normalizeCacheKey(it) != key }
-            ?: findAdjacentTocUrl(chapterUrl, +1)
+        val hasOfficialToc = hasOfficialTocFor(chapterUrl)
+        val activeOrigin = prefs.lastOreillyOrigin
+        val prev = ReaderSessionController.resolveAdjacentChapterUrl(
+            currentUrl = chapterUrl,
+            delta = -1,
+            toc = chapterToc,
+            domCandidate = prevUrl,
+            hasOfficialToc = hasOfficialToc,
+            activeOrigin = activeOrigin
+        )
+        val next = ReaderSessionController.resolveAdjacentChapterUrl(
+            currentUrl = chapterUrl,
+            delta = +1,
+            toc = chapterToc,
+            domCandidate = nextUrl,
+            hasOfficialToc = hasOfficialToc,
+            activeOrigin = activeOrigin
+        )
         return prev to next
     }
 
     private fun progressSubtitle(percent: Int): String = if (percent > 0) "$percent% read" else "Reader"
-
-    private fun findAdjacentTocUrl(url: String, delta: Int): String =
-        ReaderSessionController.findAdjacentTocUrl(url, delta, chapterToc)
 
     private fun normalizeCacheKey(url: String): String = ReaderSessionController.normalizeCacheKey(url)
 
@@ -840,8 +1381,16 @@ class ReaderController(
     // endregion
 
     companion object {
-        private const val CHAPTER_NAV_TIMEOUT_MS = 8000L
+        private const val CHAPTER_NAV_TIMEOUT_MS = 30_000L
+        private const val DISPLAY_REQUEST_TIMEOUT_MS = 30_000L
+        private const val BACKGROUND_REQUEST_TIMEOUT_MS = 15_000L
+        private const val PROGRESS_SAVE_DELAY_MS = 700L
+        private const val OFFSCREEN_VIEW_CACHE = 7
         private const val TOC_FALLBACK_DELAY_MS = 350L
-        private const val PREFETCH_LOOKAHEAD = 3
+        private const val TOC_BUSY_RECHECK_MS = 300L
+        private const val TOC_RETRY_DELAY_MS = 1_500L
+        private const val TOC_REQUEST_TIMEOUT_MS = 8_000L
+        private const val FAST_FETCH_TIMEOUT_MS = 4_000L
+        private const val VERIFY_RETRY_DELAY_MS = 2_000L
     }
 }

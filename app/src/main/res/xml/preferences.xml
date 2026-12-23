@@ -29,6 +29,12 @@
             app:key="restore_last_page"
             app:summary="Reopen the last chapter you were reading when launching the app"
             app:title="Resume last read page" />
+
+        <SwitchPreferenceCompat
+            app:defaultValue="false"
+            app:key="fast_chapter_fetch"
+            app:summary="Experimental: fetch chapter files directly after checking they match the normal page"
+            app:title="Faster chapter loading" />
     </PreferenceCategory>
 
     <PreferenceCategory app:title="Auto-Login (Encrypted On-Device)">

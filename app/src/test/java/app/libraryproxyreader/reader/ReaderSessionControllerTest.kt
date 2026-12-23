@@ -299,6 +299,99 @@ class ReaderSessionControllerTest {
     }
 
     @Test
+    fun `findAdjacentTocUrl does not skip chapters nested under Parts`() {
+        val toc = listOf(
+            TocEntry("Preface", "${ddiaBase}preface.html", isSub = false, depth = 0),
+            TocEntry("Part I", "${ddiaBase}part1.html", isSub = false, depth = 0),
+            TocEntry("Ch 1", "${ddiaBase}ch01.html", isSub = true, depth = 1),
+            TocEntry("Ch 1.1", "${ddiaBase}ch01.html#s1", isSub = true, depth = 2),
+            TocEntry("Ch 2", "${ddiaBase}ch02.html", isSub = true, depth = 1),
+            TocEntry("Part II", "${ddiaBase}part2.html", isSub = false, depth = 0),
+            TocEntry("Ch 3", "${ddiaBase}ch03.html", isSub = true, depth = 1)
+        )
+        assertEquals("${ddiaBase}part1.html", ReaderSessionController.findAdjacentTocUrl("${ddiaBase}preface.html", +1, toc))
+        assertEquals("${ddiaBase}ch01.html", ReaderSessionController.findAdjacentTocUrl("${ddiaBase}part1.html", +1, toc))
+        assertEquals("${ddiaBase}ch02.html", ReaderSessionController.findAdjacentTocUrl("${ddiaBase}ch01.html", +1, toc))
+        assertEquals("${ddiaBase}part2.html", ReaderSessionController.findAdjacentTocUrl("${ddiaBase}ch02.html", +1, toc))
+        assertEquals("${ddiaBase}ch02.html", ReaderSessionController.findAdjacentTocUrl("${ddiaBase}part2.html", -1, toc))
+        assertEquals("${ddiaBase}ch03.html", ReaderSessionController.findAdjacentTocUrl("${ddiaBase}part2.html", +1, toc))
+    }
+
+    @Test
+    fun `resolveAdjacentChapterUrl prefers official TOC over stale DOM link except unlisted pages`() {
+        val toc = listOf(
+            TocEntry("Ch 1", "${ddiaBase}ch01.html", isSub = false, depth = 0),
+            TocEntry("Ch 2", "${ddiaBase}ch02.html", isSub = false, depth = 0),
+            TocEntry("Ch 3", "${ddiaBase}ch03.html", isSub = false, depth = 0)
+        )
+        // Stale DOM link skips ch02 -> official TOC wins.
+        assertEquals(
+            "${ddiaBase}ch02.html",
+            ReaderSessionController.resolveAdjacentChapterUrl(
+                currentUrl = "${ddiaBase}ch01.html",
+                delta = +1,
+                toc = toc,
+                domCandidate = "${ddiaBase}ch03.html",
+                hasOfficialToc = true
+            )
+        )
+        // DOM link to unlisted front-matter (cover.html) is preserved.
+        assertEquals(
+            "${ddiaBase}cover.html",
+            ReaderSessionController.resolveAdjacentChapterUrl(
+                currentUrl = "${ddiaBase}ch01.html",
+                delta = -1,
+                toc = toc,
+                domCandidate = "${ddiaBase}cover.html",
+                hasOfficialToc = true
+            )
+        )
+        // Current chapter not in TOC -> falls back to DOM link.
+        assertEquals(
+            "${ddiaBase}ch01.html",
+            ReaderSessionController.resolveAdjacentChapterUrl(
+                currentUrl = "${ddiaBase}cover.html",
+                delta = +1,
+                toc = toc,
+                domCandidate = "${ddiaBase}ch01.html",
+                hasOfficialToc = true
+            )
+        )
+        // Cross-book DOM link is NOT treated as an unlisted page of this book -> TOC wins.
+        assertEquals(
+            "${ddiaBase}ch02.html",
+            ReaderSessionController.resolveAdjacentChapterUrl(
+                currentUrl = "${ddiaBase}ch01.html",
+                delta = +1,
+                toc = toc,
+                domCandidate = "${homlBase}ch01.html",
+                hasOfficialToc = true
+            )
+        )
+        // Book overview DOM link is NOT treated as an unlisted chapter -> TOC wins.
+        assertEquals(
+            "",
+            ReaderSessionController.resolveAdjacentChapterUrl(
+                currentUrl = "${ddiaBase}ch01.html",
+                delta = -1,
+                toc = toc,
+                domCandidate = ddiaBase,
+                hasOfficialToc = true
+            )
+        )
+    }
+
+    @Test
+    fun `upgradeActivePreloadTo preserves request token`() {
+        val controller = ReaderSessionController()
+        val req = controller.beginHiddenLoad(HiddenLoadPurpose.PRELOAD, "${ddiaBase}ch09.html")
+
+        assertTrue(controller.upgradeActivePreloadTo(HiddenLoadPurpose.DISPLAY, "${ddiaBase}ch09.html"))
+        assertEquals(req.token, controller.activeToken)
+        assertEquals(HiddenLoadPurpose.DISPLAY, controller.activePurpose)
+    }
+
+    @Test
     fun `history title never comes from a chapter page`() {
         val url = "https://learning.oreilly.com/library/view/cryptography-algorithms/9781835080030/Text/cover.xhtml"
         val chapter = "A Brief History and Outline of Cryptography"

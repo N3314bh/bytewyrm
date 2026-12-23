@@ -28,28 +28,25 @@ object ReaderUiStateDeriver {
         isLoading: Boolean,
         chromeVisible: Boolean,
         isFullscreen: Boolean,
-        inReaderMode: Boolean
+        inReaderMode: Boolean,
+        hasOfficialToc: Boolean = false
     ): ReaderNavState {
-        val currentCanonical = ReaderSessionController.canonicalChapterKey(currentUrl)
-
-        fun resolveAdjacent(domCandidate: String, delta: Int): String {
-            val fromDom = domCandidate.takeIf {
-                it.isNotBlank() && ReaderSessionController.canonicalChapterKey(it) != currentCanonical
-            }
-            val raw = fromDom ?: ReaderSessionController.findAdjacentTocUrl(currentUrl, delta, chapterToc)
-            if (raw.isBlank()) return ""
-            val rewritten = if (activeOrigin.isNotBlank()) {
-                ReaderSessionController.rewriteToActiveOrigin(raw, activeOrigin)
-            } else {
-                raw
-            }
-            return rewritten.takeIf {
-                ReaderSessionController.canonicalChapterKey(it) != currentCanonical
-            }.orEmpty()
-        }
-
-        val resolvedPrev = resolveAdjacent(domPrevUrl, -1)
-        val resolvedNext = resolveAdjacent(domNextUrl, +1)
+        val resolvedPrev = ReaderSessionController.resolveAdjacentChapterUrl(
+            currentUrl = currentUrl,
+            delta = -1,
+            toc = chapterToc,
+            domCandidate = domPrevUrl,
+            hasOfficialToc = hasOfficialToc,
+            activeOrigin = activeOrigin
+        )
+        val resolvedNext = ReaderSessionController.resolveAdjacentChapterUrl(
+            currentUrl = currentUrl,
+            delta = +1,
+            toc = chapterToc,
+            domCandidate = domNextUrl,
+            hasOfficialToc = hasOfficialToc,
+            activeOrigin = activeOrigin
+        )
         val activeTocIndex = ReaderSessionController.findCurrentTocIndex(currentUrl, chapterToc)
 
         val totalTopLevel = chapterToc.count { it.depth == 0 }.takeIf { it > 0 } ?: chapterToc.size
