@@ -48,3 +48,7 @@ adb install -r app/build/outputs/apk/debug/app-debug.apk
 - `app/src/main/java/app/libraryproxyreader/web/ReaderBridge.kt` — `@JavascriptInterface` bridge for scroll progress and session alerts.
 - `app/src/main/java/app/libraryproxyreader/data/` — `ReaderPreferences.kt`, `ReaderDatabase.kt` (SQLite), and `ReaderModels.kt`.
 - `app/src/main/java/app/libraryproxyreader/` — `BookmarksActivity.kt`, `HistoryActivity.kt`, `SettingsActivity.kt`.
+
+## License
+
+Copyright (C) 2026 N3314bh. Licensed under [GPL v3](LICENSE): share a modified version, share its source.
