@@ -142,7 +142,10 @@ class MainActivity : AppCompatActivity(), AppNavigator {
                 }
             }
         )
-        reader = ReaderController(this, binding, prefs, db, state, engine, chrome, navigator = this)
+        reader = ReaderController(
+            this, binding, prefs, db, state, engine, chrome, navigator = this,
+            isEngineReserved = { auth.isSilentLogin }
+        )
         search = SearchController(this, binding, prefs, db, engine, auth, navigator = this)
         home = LibraryHomeController(
             this, binding, prefs, db, state, BookTitleResolver(db), auth, search, navigator = this
@@ -206,7 +209,7 @@ class MainActivity : AppCompatActivity(), AppNavigator {
         if (state.uiMode == UiMode.HOME) {
             home.refresh()
         }
-        if (prefs.hasConfiguredPortal && !auth.isAuthenticated && state.uiMode != UiMode.AUTH) {
+        if (prefs.hasConfiguredPortal && !auth.isAuthenticated && !auth.isLoginInProgress) {
             auth.showAuthRequiredPrompt()
         }
     }
@@ -253,7 +256,7 @@ class MainActivity : AppCompatActivity(), AppNavigator {
 
     override fun setUiMode(mode: UiMode) {
         state.uiMode = mode
-        engine.setBlockNetworkImage(mode != UiMode.AUTH)
+        engine.setBlockNetworkImage(mode != UiMode.AUTH && !auth.isSilentLogin)
         binding.libraryHomeContainer.visibility = visibleIf(mode == UiMode.HOME)
         binding.searchResultsContainer.visibility = visibleIf(mode == UiMode.SEARCH)
         binding.readerRecyclerView.visibility = visibleIf(mode == UiMode.READER)
@@ -261,6 +264,8 @@ class MainActivity : AppCompatActivity(), AppNavigator {
             // Show the engine only for library login pages, never O'Reilly's own UI.
             val engineUrl = engine.pageUrl
             if (engineUrl.isBlank() || UrlUtils.isOreillyHost(UrlUtils.hostOf(engineUrl))) View.INVISIBLE else View.VISIBLE
+        } else if (auth.isSilentLogin) {
+            View.INVISIBLE
         } else {
             View.GONE
         }
@@ -309,6 +314,7 @@ class MainActivity : AppCompatActivity(), AppNavigator {
 
     /** Shows the engine WebView itself (library portal / SSO pages). */
     private fun showWebView() {
+        auth.cancelSilentLogin()
         setUiMode(UiMode.AUTH)
         if (state.currentTitle.isNotBlank()) {
             binding.toolbar.title = state.currentTitle

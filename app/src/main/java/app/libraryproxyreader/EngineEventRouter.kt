@@ -4,6 +4,8 @@ import android.content.Intent
 import android.graphics.Bitmap
 import android.view.View
 import android.webkit.CookieManager
+import android.webkit.JsPromptResult
+import android.webkit.JsResult
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
@@ -45,7 +47,7 @@ class EngineEventRouter(
     private val search: SearchController,
     private val navigator: AppNavigator
 ) {
-    /** True while the engine works invisibly behind the native UI (anything but AUTH mode). */
+    /** True while the engine WebView is off screen (anything but AUTH mode). */
     private val isEngineHidden: Boolean get() = state.uiMode != UiMode.AUTH
 
     fun attach() {
@@ -114,8 +116,29 @@ class EngineEventRouter(
     // region Chrome client
 
     private inner class EngineChromeClient : WebChromeClient() {
+        // A hidden sign-in must not pop the portal's own dialogs over the native screen.
+        override fun onJsAlert(view: WebView?, url: String?, message: String?, result: JsResult?) =
+            dismissIfSilent(result) || super.onJsAlert(view, url, message, result)
+
+        override fun onJsConfirm(view: WebView?, url: String?, message: String?, result: JsResult?) =
+            dismissIfSilent(result) || super.onJsConfirm(view, url, message, result)
+
+        override fun onJsPrompt(
+            view: WebView?,
+            url: String?,
+            message: String?,
+            defaultValue: String?,
+            result: JsPromptResult?
+        ) = dismissIfSilent(result) || super.onJsPrompt(view, url, message, defaultValue, result)
+
+        private fun dismissIfSilent(result: JsResult?): Boolean {
+            if (!auth.isSilentLogin || result == null) return false
+            result.cancel()
+            return true
+        }
+
         override fun onProgressChanged(view: WebView?, newProgress: Int) {
-            val showProgress = !isEngineHidden || engine.activePurpose == HiddenLoadPurpose.DISPLAY
+            val showProgress = auth.isLoginInProgress || engine.activePurpose == HiddenLoadPurpose.DISPLAY
             if (showProgress) {
                 binding.progressBar.progress = newProgress
                 binding.progressBar.visibility = if (newProgress in 1..99) View.VISIBLE else View.GONE
@@ -147,7 +170,7 @@ class EngineEventRouter(
             val uri = request?.url ?: return null
             val host = uri.host?.lowercase().orEmpty()
             val path = uri.path?.lowercase().orEmpty()
-            if (EngineRequestFilter.shouldBlock(host, path, skipHeavyAssets = isEngineHidden)) {
+            if (EngineRequestFilter.shouldBlock(host, path, skipHeavyAssets = !auth.isLoginInProgress)) {
                 return EngineRequestFilter.emptyResponse()
             }
             return super.shouldInterceptRequest(view, request)
@@ -171,6 +194,10 @@ class EngineEventRouter(
             onUi {
                 binding.progressBar.visibility = View.GONE
                 binding.swipeRefresh.isRefreshing = false
+                if (auth.isSilentLogin) {
+                    auth.onSilentLoadError()
+                    return@onUi
+                }
                 reader.onMainFrameLoadError()
                 val desc = error?.description?.toString().orEmpty()
                 Toast.makeText(activity, "Network error loading page: $desc", Toast.LENGTH_LONG).show()
@@ -185,9 +212,12 @@ class EngineEventRouter(
             if (isOreilly) {
                 view?.evaluateJavascript(ReaderScriptInjector.buildPassiveTocObserverScript(), null)
             }
-            if (!isEngineHidden) {
-                // Any navigation or reload in AUTH mode supersedes a running capability check.
+            if (auth.isLoginInProgress) {
+                // Any navigation or reload during sign-in supersedes a running capability check.
                 auth.cancelCapabilityCheck()
+                auth.cancelStallFailure()
+            }
+            if (!isEngineHidden) {
                 // Never allow O'Reilly's web interface to flash on screen.
                 binding.swipeRefresh.visibility = if (isOreilly) View.INVISIBLE else View.VISIBLE
                 state.currentUrl = url
@@ -206,7 +236,8 @@ class EngineEventRouter(
             }
             view?.evaluateJavascript(ReaderScriptInjector.buildPassiveTocObserverScript(), null)
             // Extract as early as possible; onPageFinished extracts again as a fallback.
-            val looksLikeChapter = url.contains("/library/view/", ignoreCase = true) &&
+            val looksLikeChapter = !auth.isSilentLogin &&
+                url.contains("/library/view/", ignoreCase = true) &&
                 !page.isTempAccess &&
                 !ReaderSessionController.isBookOverviewUrl(url)
             if (looksLikeChapter) {
@@ -241,17 +272,17 @@ class EngineEventRouter(
             auth.saveActiveOreillyOrigin(page.uri)
         }
 
-        if (isEngineHidden) {
+        if (!auth.isLoginInProgress) {
             if (page.isOreilly && !page.isChapter) {
                 view?.evaluateJavascript(ReaderScriptInjector.buildSessionCheckScript(), null)
             }
-            // While AUTH mode is active, the user is already inside the login flow: don't run
+            // While signing in, the user is already inside the login flow: don't run
             // session-expiry checks (which false-positive on login pages) or consume pending
             // search/resume targets before verifySessionCapability() unlocks the session.
             if (handlePendingSearch(page)) return
             if (handlePendingResume(page)) return
         } else {
-            if (page.isOreilly && !page.isLoginUrl) {
+            if (!isEngineHidden && page.isOreilly && !page.isLoginUrl) {
                 navigator.applyReaderStyles()
             }
             auth.maybeRunAutoLogin(view, url)
@@ -319,8 +350,8 @@ class EngineEventRouter(
 
     /** Reacts to the kind of page that loaded. Returns true when nothing further should run. */
     private fun routeByPageType(view: WebView?, page: EnginePage): Boolean = when {
-        !isEngineHidden -> {
-            // In AUTH mode, always verify any usable O'Reilly page (including a chapter or
+        auth.isLoginInProgress -> {
+            // While signing in, always verify any usable O'Reilly page (including a chapter or
             // book overview landing page) before unlocking the app.
             when {
                 page.isUsableOreilly -> {

@@ -62,4 +62,15 @@
     <string name="delete">Delete</string>
     <string name="clear">Clear</string>
     <string name="open">Open</string>
+    <string name="signing_in">Signing in…</string>
+    <string name="signed_in">Signed in</string>
+    <string name="try_again">Try again</string>
+    <string name="login_failed_title">Couldn\'t sign you in</string>
+    <string name="login_failed_timeout">Sign-in is taking too long. Try again, or use Manual login.</string>
+    <string name="login_failed_rejected">The library didn\'t accept the sign-in. Check your saved credentials in Settings, or use Manual login.</string>
+    <string name="login_failed_incomplete">Login could not complete — please try again in a few minutes.</string>
+    <string name="login_failed_needs_input">Your library needs you to complete a step yourself (such as a verification check). Use Manual login.</string>
+    <string name="login_failed_network">Network error while signing in. Check your connection and try again.</string>
+    <string name="login_failed_suspended">Your library proxy temporarily suspended logins after too many attempts. Please wait a few minutes and try again.</string>
+    <string name="keep_waiting">Keep waiting</string>
 </resources>

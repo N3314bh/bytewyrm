@@ -47,6 +47,21 @@ class AuthController(
     /** Deep link that arrived before the user was signed in. Takes priority over [pendingResumeUrl]. */
     var pendingDeepLinkUrl: String? = null
 
+    /** "Log in" is running with the engine WebView hidden; the user stays on their current screen. */
+    @Volatile
+    var isSilentLogin = false
+        private set
+
+    /** The engine is driving a sign-in, visibly (manual login) or silently. */
+    val isLoginInProgress: Boolean get() = isSilentLogin || state.uiMode == UiMode.AUTH
+
+    private var subtitleBeforeLogin: CharSequence? = null
+
+    // Failures are reported only once the redirect chain has stopped moving, so an intermediate
+    // page can't claim a sign-in failed while it is still going to succeed.
+    private val failureHandler = Handler(Looper.getMainLooper())
+    private var stallFailure: Runnable? = null
+
     private var pendingOneShotAutoLogin = false
     private var manualLoginOnly = false
     private var pendingCapabilityCheckUrl = ""
@@ -66,6 +81,8 @@ class AuthController(
 
     fun release() {
         handler.removeCallbacksAndMessages(null)
+        failureHandler.removeCallbacksAndMessages(null)
+        stallFailure = null
         authPromptDialog?.dismiss()
         authPromptDialog = null
     }
@@ -101,13 +118,17 @@ class AuthController(
     fun showAuthRequiredPrompt() {
         if (activity.isFinishing || activity.isDestroyed) return
         if (authPromptDialog?.isShowing == true) return
+        if (isSilentLogin) {
+            showSigningInDialog()
+            return
+        }
         if (!prefs.hasConfiguredPortal) {
             showFirstRunPortalDialog()
             return
         }
         isAuthenticated = false
         prefs.isSessionVerified = false
-        binding.toolbar.subtitle = "Sign in required"
+        binding.toolbar.subtitle = SIGN_IN_REQUIRED
 
         val builder = MaterialAlertDialogBuilder(activity)
             .setTitle("Library sign-in required")
@@ -160,6 +181,10 @@ class AuthController(
     // region Login flow
 
     fun reauthViaLibraryPortal() {
+        if (isSilentLogin) {
+            showSigningInDialog()
+            return
+        }
         if (prefs.libraryPortalUrl.isBlank()) {
             showFirstRunPortalDialog()
             return
@@ -170,11 +195,17 @@ class AuthController(
             showAuthRequiredPrompt()
             return
         }
-        Toast.makeText(activity, R.string.reauth_toast, Toast.LENGTH_SHORT).show()
-        beginLibraryLogin(autoSubmit = prefs.autoLoginEnabled && creds.hasCredentials())
+        val autoSubmit = prefs.autoLoginEnabled && creds.hasCredentials()
+        if (!autoSubmit) {
+            Toast.makeText(activity, R.string.reauth_toast, Toast.LENGTH_SHORT).show()
+        }
+        beginLibraryLogin(autoSubmit)
     }
 
-    /** Shows the engine WebView on the library portal so the user can sign in. */
+    /**
+     * Signs in through the library portal. With [autoSubmit] and saved credentials this happens
+     * silently; otherwise the engine WebView is shown so the user can sign in there.
+     */
     fun beginLibraryLogin(autoSubmit: Boolean, manualOnly: Boolean = false) {
         val portal = prefs.libraryPortalUrl
         if (portal.isBlank()) {
@@ -199,10 +230,12 @@ class AuthController(
                 pendingResumeUrl = active
             }
         }
+        cancelSilentLogin()
         engine.cancel()
         onStartingLogin()
 
         cancelCapabilityCheck()
+        cancelStallFailure()
         authPromptDialog?.dismiss()
         authPromptDialog = null
         pendingOneShotAutoLogin = autoSubmit
@@ -210,15 +243,143 @@ class AuthController(
         resetAutoLoginThrottle()
         lastAutoLoginRedirectMs = 0L
         binding.sessionBanner.visibility = View.GONE
-        navigator.setUiMode(UiMode.AUTH)
-        binding.toolbar.title = "Library Login"
-        binding.toolbar.subtitle = null
+        if (autoSubmit && !manualOnly && creds.hasCredentials()) {
+            startSilentLogin()
+        } else {
+            navigator.setUiMode(UiMode.AUTH)
+            binding.toolbar.title = "Library Login"
+            binding.toolbar.subtitle = null
+        }
         binding.progressBar.visibility = View.VISIBLE
         engine.loadUrl(portalUrl)
     }
 
+    private fun startSilentLogin() {
+        engine.webView.stopLoading()
+        isSilentLogin = true
+        // Nothing else may use the engine until the session is verified again.
+        isAuthenticated = false
+        prefs.isSessionVerified = false
+        // Leaving a visible manual login: go Home so the portal page is no longer on screen.
+        if (state.uiMode == UiMode.AUTH) navigator.showLibraryHome()
+        // INVISIBLE rather than GONE: the login page needs real layout for its form to be found.
+        binding.swipeRefresh.visibility = View.INVISIBLE
+        engine.setBlockNetworkImage(false)
+        subtitleBeforeLogin = binding.toolbar.subtitle
+        binding.toolbar.subtitle = activity.getString(R.string.signing_in)
+        showSigningInToast()
+        failureHandler.postDelayed({
+            reportLoginFailure(R.string.login_failed_timeout)
+        }, SILENT_LOGIN_DEADLINE_MS)
+    }
+
+    /** Stops a silent sign-in, leaving the user signed out. No-op if none is running. */
+    fun cancelSilentLogin() {
+        if (!isSilentLogin) return
+        cancelCapabilityCheck()
+        failureHandler.removeCallbacksAndMessages(null)
+        stallFailure = null
+        pendingOneShotAutoLogin = false
+        engine.webView.stopLoading()
+        finishSilentLogin()
+    }
+
+    private fun finishSilentLogin() {
+        isSilentLogin = false
+        failureHandler.removeCallbacksAndMessages(null)
+        stallFailure = null
+        binding.swipeRefresh.visibility = View.GONE
+        binding.progressBar.visibility = View.GONE
+        engine.setBlockNetworkImage(true)
+        val shown = binding.toolbar.subtitle?.toString()
+        if (shown == activity.getString(R.string.signing_in) || shown == SIGN_IN_REQUIRED) {
+            // The saved subtitle is usually the prompt's "Sign in required"; don't bring it back.
+            binding.toolbar.subtitle = if (state.uiMode == UiMode.HOME) {
+                "My Library"
+            } else {
+                subtitleBeforeLogin?.takeUnless { it.toString() == SIGN_IN_REQUIRED }
+            }
+        }
+    }
+
+    private fun showSigningInToast() {
+        Toast.makeText(activity, R.string.signing_in, Toast.LENGTH_SHORT).show()
+    }
+
+    private fun showSigningInDialog() {
+        if (authPromptDialog?.isShowing == true) return
+        authPromptDialog = MaterialAlertDialogBuilder(activity)
+            .setTitle(R.string.signing_in)
+            .setPositiveButton(R.string.keep_waiting, null)
+            .setNeutralButton("Manual login") { _, _ -> beginLibraryLogin(autoSubmit = false, manualOnly = true) }
+            .setNegativeButton(android.R.string.cancel) { _, _ ->
+                cancelSilentLogin()
+                binding.toolbar.subtitle = SIGN_IN_REQUIRED
+            }
+            .create().also { dialog ->
+                dialog.setOnDismissListener { if (authPromptDialog === dialog) authPromptDialog = null }
+                dialog.show()
+            }
+    }
+
+    /** Reports [message] unless another navigation or a successful check happens first. */
+    private fun scheduleStallFailure(
+        message: Int,
+        delayMs: Long = LOGIN_STALL_MS,
+        canRetry: Boolean = true
+    ) {
+        cancelStallFailure()
+        val failure = Runnable {
+            stallFailure = null
+            reportLoginFailure(message, canRetry)
+        }
+        stallFailure = failure
+        failureHandler.postDelayed(failure, delayMs)
+    }
+
+    /** Called whenever sign-in makes progress (e.g. a new page starts loading). */
+    fun cancelStallFailure() {
+        stallFailure?.let(failureHandler::removeCallbacks)
+        stallFailure = null
+    }
+
+    private fun reportLoginFailure(message: Int, canRetry: Boolean = true) {
+        if (!isLoginInProgress) return
+        cancelStallFailure()
+        binding.progressBar.visibility = View.GONE
+        if (!isSilentLogin) {
+            // Re-login resubmits credentials, which a suspended proxy must not receive.
+            if (message != R.string.login_failed_suspended) {
+                binding.sessionBanner.visibility = View.VISIBLE
+            }
+            Toast.makeText(activity, message, Toast.LENGTH_LONG).show()
+            return
+        }
+        cancelSilentLogin()
+        binding.toolbar.subtitle = SIGN_IN_REQUIRED
+        if (activity.isFinishing || activity.isDestroyed) return
+        val builder = MaterialAlertDialogBuilder(activity)
+            .setTitle(R.string.login_failed_title)
+            .setMessage(message)
+            .setCancelable(false)
+            .setPositiveButton("Manual login") { _, _ -> beginLibraryLogin(autoSubmit = false, manualOnly = true) }
+            .setNegativeButton(android.R.string.cancel, null)
+        if (canRetry) {
+            builder.setNeutralButton(R.string.try_again) { _, _ -> beginLibraryLogin(autoSubmit = true) }
+        }
+        authPromptDialog?.dismiss()
+        authPromptDialog = builder.create().also { dialog ->
+            dialog.setOnDismissListener { if (authPromptDialog === dialog) authPromptDialog = null }
+            dialog.show()
+        }
+    }
+
+    /** A silent sign-in can't recover from a network error on its own. */
+    fun onSilentLoadError() = reportLoginFailure(R.string.login_failed_network)
+
     /** Called when returning from Settings/Bookmarks/History: retry auto-login or re-prompt. */
     fun onReturnedToMainScreen() {
+        if (isSilentLogin) return
         if (state.uiMode == UiMode.AUTH && isAutoLoginArmed) {
             val engineUrl = engine.pageUrl
             if (engineUrl.isNotBlank()) {
@@ -250,7 +411,7 @@ class AuthController(
             autoLoginAttemptsInWindow = 0
         }
         if (autoLoginAttemptsInWindow >= MAX_AUTO_LOGIN_ATTEMPTS) {
-            binding.sessionBanner.visibility = View.VISIBLE
+            scheduleStallFailure(R.string.login_failed_rejected, canRetry = false)
             return
         }
 
@@ -269,46 +430,44 @@ class AuthController(
      * back to the library portal, throttled so EZproxy can't suspend the account in a loop.
      */
     fun bounceOreillyLoginToPortal() {
-        binding.swipeRefresh.visibility = View.INVISIBLE
+        setEngineVisible(false)
         val now = System.currentTimeMillis()
         if (now - lastAutoLoginRedirectMs > AUTO_LOGIN_WINDOW_MS) {
             lastAutoLoginRedirectMs = now
             engine.loadUrl(prefs.libraryPortalUrl)
         } else {
             pendingOneShotAutoLogin = false
-            binding.progressBar.visibility = View.GONE
-            binding.sessionBanner.visibility = View.VISIBLE
-            Toast.makeText(
-                activity,
-                "Login could not complete — please try again in a few minutes.",
-                Toast.LENGTH_LONG
-            ).show()
+            scheduleStallFailure(R.string.login_failed_incomplete)
         }
     }
 
     /** An AUTH landing page cannot complete login on its own (e.g. temporary-access interstitial). */
     fun onAuthDeadEnd() {
-        binding.swipeRefresh.visibility = View.INVISIBLE
-        binding.progressBar.visibility = View.GONE
-        binding.sessionBanner.visibility = View.VISIBLE
+        setEngineVisible(false)
+        scheduleStallFailure(R.string.login_failed_incomplete)
     }
 
     /** A library login / SSO / CAPTCHA page finished loading: show it and watch for proxy suspension. */
     fun onLibraryPageShown(view: WebView?) {
-        binding.swipeRefresh.visibility = View.VISIBLE
+        setEngineVisible(true)
+        // Silently, a page that never moves on is waiting for input the user can't see.
+        if (isSilentLogin && stallFailure == null) {
+            scheduleStallFailure(R.string.login_failed_needs_input)
+        }
         view?.evaluateJavascript(ReaderScriptInjector.buildDetectProxySuspensionScript()) { res ->
             if (res == "true") {
                 activity.runOnUiThread {
                     pendingOneShotAutoLogin = false
-                    binding.progressBar.visibility = View.GONE
-                    Toast.makeText(
-                        activity,
-                        "Your library proxy temporarily suspended logins after too many attempts. Please wait a few minutes and try again.",
-                        Toast.LENGTH_LONG
-                    ).show()
+                    reportLoginFailure(R.string.login_failed_suspended, canRetry = false)
                 }
             }
         }
+    }
+
+    /** Shows or hides the engine during a manual login; a silent one never shows it. */
+    private fun setEngineVisible(visible: Boolean) {
+        if (isSilentLogin) return
+        binding.swipeRefresh.visibility = if (visible) View.VISIBLE else View.INVISIBLE
     }
 
     private fun resetAutoLoginThrottle() {
@@ -321,12 +480,18 @@ class AuthController(
     // region Bridge events
 
     fun onSessionMaybeExpired() {
-        if (!prefs.hasConfiguredPortal || state.uiMode == UiMode.AUTH || !isAuthenticated) return
+        if (!prefs.hasConfiguredPortal || isLoginInProgress || !isAuthenticated) return
         isAuthenticated = false
         val now = System.currentTimeMillis()
         if (now - lastSessionExpiredRepromptMs > SESSION_EXPIRED_REPROMPT_MS) {
             lastSessionExpiredRepromptMs = now
-            val currentUrl = state.currentUrl
+            // Resume only what is open or loading; on Home, currentUrl may be a deleted book.
+            val currentUrl = when {
+                engine.activePurpose == app.libraryproxyreader.reader.HiddenLoadPurpose.DISPLAY ->
+                    engine.activeUrl.orEmpty()
+                state.uiMode == UiMode.READER -> state.currentUrl
+                else -> ""
+            }
             if (pendingResumeUrl.isNullOrBlank() &&
                 UrlUtils.isOreillyHost(UrlUtils.hostOf(currentUrl)) &&
                 currentUrl.contains("/library/view/", ignoreCase = true) &&
@@ -356,6 +521,17 @@ class AuthController(
             }
             else -> return
         }
+        if (status == "submitted") {
+            cancelStallFailure()
+            if (isSilentLogin) {
+                scheduleStallFailure(R.string.login_failed_timeout, SUBMITTED_STALL_MS)
+                return
+            }
+        } else if (isSilentLogin) {
+            // The user can't complete this on a hidden page; offer manual login if it stays there.
+            scheduleStallFailure(R.string.login_failed_needs_input, VERIFICATION_STALL_MS)
+            return
+        }
         Toast.makeText(activity, message, length).show()
     }
 
@@ -382,6 +558,7 @@ class AuthController(
         if (view == null || url.isBlank()) return
         if (pendingCapabilityCheckUrl == url) return
         cancelCapabilityCheck()
+        cancelStallFailure()
         pendingCapabilityCheckUrl = url
         startCapabilityCheck(view, url)
     }
@@ -394,7 +571,7 @@ class AuthController(
     }
 
     private fun isCapabilityCheckStale(view: WebView, url: String): Boolean {
-        if (state.uiMode != UiMode.AUTH || pendingCapabilityCheckUrl != url) return true
+        if (!isLoginInProgress || pendingCapabilityCheckUrl != url) return true
         val currentUrl = view.url.orEmpty()
         // Compare host rather than full URL: O'Reilly's SPA may call history.pushState/replaceState
         // without triggering onPageStarted; real navigations and reloads already cancel in onPageStarted.
@@ -423,7 +600,7 @@ class AuthController(
                     } else {
                         // Not yet authenticated (e.g. an interstitial like /library-access/).
                         // Keep O'Reilly UI hidden and retry once before surfacing the error banner.
-                        binding.swipeRefresh.visibility = View.INVISIBLE
+                        setEngineVisible(false)
                         retryOrFailCapabilityCheck(view, url)
                     }
                 }
@@ -446,18 +623,15 @@ class AuthController(
             }, CAPABILITY_RETRY_DELAY_MS)
         } else {
             cancelCapabilityCheck()
-            binding.progressBar.visibility = View.GONE
-            binding.sessionBanner.visibility = View.VISIBLE
-            Toast.makeText(
-                activity,
-                R.string.session_verify_failed_toast,
-                Toast.LENGTH_LONG
-            ).show()
+            scheduleStallFailure(R.string.session_verify_failed_toast)
         }
     }
 
     private fun markAuthenticatedAndResume(landedUrl: String) {
         cancelCapabilityCheck()
+        cancelStallFailure()
+        val wasSilent = isSilentLogin
+        if (wasSilent) finishSilentLogin()
         isAuthenticated = true
         prefs.isSessionVerified = true
         pendingOneShotAutoLogin = false
@@ -477,6 +651,10 @@ class AuthController(
                 navigator.openUrl(DeepLinks.rehomeAfterLogin(target, landedUrl, prefs.lastOreillyOrigin))
             }
             onConsumePendingSearch(true) -> Unit
+            wasSilent -> {
+                navigator.refreshLibraryHomeIfShowing()
+                Toast.makeText(activity, R.string.signed_in, Toast.LENGTH_SHORT).show()
+            }
             else -> navigator.showLibraryHome()
         }
     }
@@ -484,12 +662,17 @@ class AuthController(
     // endregion
 
     companion object {
+        private const val SIGN_IN_REQUIRED = "Sign in required"
+        private const val SUBMITTED_STALL_MS = 30_000L
         private const val AUTO_LOGIN_WINDOW_MS = 30_000L
         private const val MAX_AUTO_LOGIN_ATTEMPTS = 2
         private const val SESSION_EXPIRED_REPROMPT_MS = 20_000L
         private const val CAPABILITY_POLL_ATTEMPTS = 14
         private const val CAPABILITY_POLL_INTERVAL_MS = 450L
         private const val CAPABILITY_RETRY_DELAY_MS = 1_500L
-        private const val MAX_CAPABILITY_RETRIES = 1
+        private const val MAX_CAPABILITY_RETRIES = 3
+        private const val LOGIN_STALL_MS = 15_000L
+        private const val VERIFICATION_STALL_MS = 8_000L
+        private const val SILENT_LOGIN_DEADLINE_MS = 60_000L
     }
 }
