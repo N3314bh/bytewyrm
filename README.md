@@ -11,6 +11,7 @@ A native Android (Kotlin + Material 3 + WebView) wrapper designed specifically f
 - **Reading Progress, Bookmarks & History**: Automatically tracks scroll percentage per chapter in a local SQLite database, restores scroll position when you revisit a page, and provides dedicated **Bookmarks** and **History** screens. Single books can be removed from history without losing their bookmarks.
 - **Background Sign-In**: **Log in** signs you in without leaving the current screen, and says what went wrong if it fails. Manual login is always available.
 - **Faster Chapter Loading (experimental, off by default)**: Fetches chapter files directly after checking that they match the normal page. Turn it on in **Settings**.
+- **Math Rendering**: Shows LaTeX formulas in tables, equations and text, using a bundled copy of [KaTeX](https://katex.org) (MIT license).
 - **Mobile-Friendly Navigation & Fullscreen**: Compact bottom bar (`Home`, `TOC`, `Search`, `Reader`, `More`) plus true immersive fullscreen reading mode with a floating exit pill.
 
 ## Build & Run
