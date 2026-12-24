@@ -4,7 +4,7 @@ package app.libraryproxyreader.reader
  * Lightweight, pure-Kotlin HTML-to-ReaderBlock parser for O'Reilly chapters.
  * Produces native blocks for prose, headings, lists, quotes, callouts, code blocks,
  * and images, while isolating complex <table>, <svg>, and <math> elements into
- * on-demand WebBlock cards.
+ * on-demand WebBlock cards. LaTeX becomes text where possible (see [TexMath]), else a card too.
  */
 object ChapterHtmlParser {
 
@@ -72,7 +72,7 @@ object ChapterHtmlParser {
         if (includeChapterMarker && displayTitle.isNotBlank()) {
             blocks.add(ReaderBlock.ChapterMarker(chapterUrl, displayTitle))
         }
-        val clean = rawHtml.trim()
+        val clean = TexMath.prepareHtml(rawHtml.trim())
         if (clean.isEmpty()) return blocks
 
         val cursor = HtmlCursor(clean)
@@ -226,7 +226,12 @@ object ChapterHtmlParser {
                 name == "math" -> {
                     flushInlineParagraph()
                     val inner = if (tag.selfClosing) "" else cursor.readInnerHtml(name)
-                    val full = tag.raw + inner + if (tag.selfClosing) "" else "</math>"
+                    val full = when {
+                        // LaTeX source for the dialog to typeset, not MathML.
+                        tag.raw.contains(TexMath.MARKER_ATTR) -> "<div>$inner</div>"
+                        tag.selfClosing -> tag.raw
+                        else -> tag.raw + inner + "</math>"
+                    }
                     val anchors = pendingAnchors.toSet() + extractAllIds(inner)
                     pendingAnchors.clear()
                     val preview = summarizeWebBlock(inner, "Tap to view formatted equation")
@@ -702,6 +707,7 @@ object ChapterHtmlParser {
         val text = decodeHtmlEntities(TAG_REGEX.replace(inner, " "))
             .replace(WHITESPACE_REGEX, " ")
             .trim()
+            .let(TexMath::replaceInPlainText)
         if (text.isBlank()) return fallback
         return if (text.length > 90) text.take(87).trimEnd() + "…" else text
     }
