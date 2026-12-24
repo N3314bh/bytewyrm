@@ -1,4 +1,4 @@
-# Library Proxy Reader (Android)
+# Bytewyrm (Android)
 
 > **Unofficial wrapper:** Not affiliated with, endorsed by, or sponsored by O'Reilly Media. Requires your own active public library subscription that includes O'Reilly access.
 

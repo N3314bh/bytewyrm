@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">Library Proxy Reader</string>
+    <string name="app_name">Bytewyrm</string>
     <string name="title_bookmarks">Bookmarks</string>
     <string name="title_history">Reading History</string>
     <string name="title_settings">Settings</string>
