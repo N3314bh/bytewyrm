@@ -24,8 +24,6 @@ class SearchResultAdapter(
     override fun onBindViewHolder(holder: ViewHolder, position: Int) {
         val item = items[position]
         val b = holder.binding
-        val formatLabel = item.format.replace("-", " ").ifBlank { "book" }
-        b.txtFormatBadge.text = formatLabel
         b.txtYear.text = item.year
         b.txtYear.visibility = if (item.year.isNotBlank()) View.VISIBLE else View.GONE
         b.txtTitle.text = item.title

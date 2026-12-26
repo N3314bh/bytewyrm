@@ -14,15 +14,14 @@ class SearchHelperTest {
             SearchRequest(query = "machine learning"),
             enc
         )
-        assertEquals("/api/v2/search/?query=machine+learning&limit=20&page=0", path)
+        assertEquals("/api/v2/search/?query=machine+learning&limit=20&page=0&formats=book", path)
     }
 
     @Test
-    fun buildApiPath_withFormatSortAndPage() {
+    fun buildApiPath_withSortAndPage() {
         val path = SearchHelper.buildApiPath(
             SearchRequest(
                 query = "python",
-                format = SearchFormat.VIDEO,
                 sort = SearchSort.NEWEST,
                 page = 2,
                 limit = 20
@@ -30,7 +29,7 @@ class SearchHelperTest {
             enc
         )
         assertEquals(
-            "/api/v2/search/?query=python&limit=20&page=2&formats=video&sort=date_added",
+            "/api/v2/search/?query=python&limit=20&page=2&formats=book&sort=date_added",
             path
         )
     }
@@ -57,14 +56,23 @@ class SearchHelperTest {
     }
 
     @Test
-    fun buildHeaderText_includesCountFormatAndSort() {
+    fun buildHeaderText_includesCountAndSort() {
         val header = SearchHelper.buildHeaderText(
             query = "rust",
             loadedCount = 20,
             totalCount = 140,
-            format = SearchFormat.BOOK,
             sort = SearchSort.POPULAR
         )
-        assertEquals("\"rust\" (20 of 140) • Books • Sorted: Popular", header)
+        assertEquals("\"rust\" (20 of 140 books) • Sorted: Popular", header)
+    }
+
+    @Test
+    fun parseSearchResults_dropsEverythingButBooks() {
+        val raw = """{"ok":true,"query":"q","items":[
+            {"url":"https://x/library/view/a/1/","format":"book"},
+            {"url":"https://x/library/view/b/2/","format":"audiobook"},
+            {"url":"https://x/videos/c/3/"}]}"""
+        val items = EnginePayloads.parseSearchResults(raw, SearchSort.RELEVANCE).items
+        assertEquals(listOf("https://x/library/view/a/1/"), items.map { it.url })
     }
 }

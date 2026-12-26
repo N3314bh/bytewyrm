@@ -41,7 +41,10 @@ class HistoryActivity : AppCompatActivity() {
 
         adapter = BookProgressAdapter(
             onClick = { row ->
-                setResult(RESULT_OK, Intent().putExtra(MainActivity.EXTRA_OPEN_URL, row.url))
+                val data = Intent()
+                    .putExtra(MainActivity.EXTRA_OPEN_URL, row.url)
+                    .putExtra(MainActivity.EXTRA_SHOW_BOOK_PAGE, true)
+                setResult(RESULT_OK, data)
                 finish()
             },
             onDelete = { row ->

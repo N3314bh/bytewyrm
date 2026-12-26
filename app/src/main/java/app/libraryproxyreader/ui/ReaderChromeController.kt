@@ -1,8 +1,12 @@
 package app.libraryproxyreader.ui
 
 import android.app.Activity
+import android.graphics.Color
+import android.graphics.drawable.ColorDrawable
+import android.graphics.drawable.LayerDrawable
 import android.os.Handler
 import android.os.Looper
+import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
 import androidx.core.view.ViewCompat
@@ -15,23 +19,24 @@ import app.libraryproxyreader.databinding.ActivityMainBinding
 
 /**
  * Owns the app "chrome" around content: system-bar insets, immersive fullscreen, and the
- * auto-hiding toolbar / bottom nav / chapter nav bar while reading.
+ * auto-hiding toolbar / bottom bar while reading.
  *
  * @param isChapterNavLoading chrome stays visible while a chapter is loading.
- * @param onFullscreenExited lets the reader re-evaluate its nav bar when fullscreen ends.
+ * @param onBarsRestored lets the reader re-evaluate its bars when they can be shown again.
  */
 class ReaderChromeController(
     private val activity: Activity,
     private val binding: ActivityMainBinding,
     private val state: AppState,
     private val isChapterNavLoading: () -> Boolean,
-    private val onFullscreenExited: () -> Unit
+    private val onBarsRestored: () -> Unit
 ) {
     var isFullscreen = false
         private set
     var readerChromeVisible = true
         private set
     private var isImeVisible = false
+    private var blackBottomBar = false
 
     private val handler = Handler(Looper.getMainLooper())
     private val autoHideRunnable = Runnable {
@@ -55,6 +60,18 @@ class ReaderChromeController(
         val controller = WindowCompat.getInsetsController(activity.window, activity.window.decorView)
         controller.isAppearanceLightStatusBars = !isNightUi
         controller.isAppearanceLightNavigationBars = !isNightUi
+        blackBottomBar = isNightUi
+        if (isNightUi) {
+            // True black, so AMOLED screens leave these pixels off.
+            binding.bottomBar.setBackgroundColor(Color.BLACK)
+            activity.window.navigationBarColor = Color.BLACK
+        }
+    }
+
+    /** Paints the area behind the system navigation bar, which the root view only pads. */
+    private fun blackStrip(height: Int) = LayerDrawable(arrayOf(ColorDrawable(Color.BLACK))).apply {
+        setLayerGravity(0, Gravity.BOTTOM)
+        setLayerHeight(0, height)
     }
 
     /** Single tap on the reader toggles the bars. */
@@ -77,8 +94,8 @@ class ReaderChromeController(
         readerChromeVisible = true
         cancelAnimations()
         binding.appBar.alpha = 1f
-        binding.bottomNav.alpha = 1f
-        binding.chapterNavBar.alpha = CHAPTER_NAV_ALPHA
+        binding.bottomBar.alpha = 1f
+        binding.bookProgressBar.alpha = 1f
         if (!isFullscreen) {
             binding.appBar.visibility = View.VISIBLE
         }
@@ -94,18 +111,18 @@ class ReaderChromeController(
         cancelAnimations()
         if (visible) {
             binding.appBar.visibility = View.VISIBLE
-            binding.bottomNav.visibility = View.VISIBLE
-            binding.chapterNavBar.visibility = View.VISIBLE
+            binding.bottomBar.visibility = View.VISIBLE
+            onBarsRestored()
+            binding.bookProgressBar.animate().alpha(1f).setDuration(FADE_MS).start()
             binding.appBar.animate().alpha(1f).setDuration(FADE_MS).start()
-            binding.bottomNav.animate().alpha(1f).setDuration(FADE_MS).start()
-            binding.chapterNavBar.animate().alpha(CHAPTER_NAV_ALPHA).setDuration(FADE_MS).start()
+            binding.bottomBar.animate().alpha(1f).setDuration(FADE_MS).start()
             if (scheduleAutoHide) {
                 handler.postDelayed(autoHideRunnable, AUTO_HIDE_DELAY_MS)
             }
         } else {
             fadeOutAndHide(binding.appBar)
-            fadeOutAndHide(binding.bottomNav)
-            fadeOutAndHide(binding.chapterNavBar)
+            fadeOutAndHide(binding.bottomBar)
+            fadeOutAndHide(binding.bookProgressBar)
         }
     }
 
@@ -116,7 +133,6 @@ class ReaderChromeController(
             binding.appBar.visibility = View.GONE
             updateBottomNavVisibility()
             binding.sessionBanner.visibility = View.GONE
-            binding.chapterNavBar.visibility = View.GONE
             binding.bookProgressBar.visibility = View.GONE
             binding.fabExitFullscreen.visibility = View.VISIBLE
             controller.hide(WindowInsetsCompat.Type.systemBars())
@@ -126,7 +142,7 @@ class ReaderChromeController(
             binding.appBar.visibility = View.VISIBLE
             updateBottomNavVisibility()
             binding.fabExitFullscreen.visibility = View.GONE
-            onFullscreenExited()
+            onBarsRestored()
             controller.show(WindowInsetsCompat.Type.systemBars())
         }
         updateContentContainerMargins()
@@ -134,7 +150,7 @@ class ReaderChromeController(
 
     fun updateBottomNavVisibility() {
         val hiddenByReaderChrome = isReading && !readerChromeVisible
-        binding.bottomNav.visibility =
+        binding.bottomBar.visibility =
             if (isFullscreen || isImeVisible || hiddenByReaderChrome) View.GONE else View.VISIBLE
         updateContentContainerMargins()
     }
@@ -150,7 +166,7 @@ class ReaderChromeController(
         }
         val desiredBottom = when {
             overlayMode -> 0
-            binding.bottomNav.visibility == View.VISIBLE -> binding.bottomChrome.height
+            binding.bottomBar.visibility == View.VISIBLE -> binding.bottomChrome.height
             else -> 0
         }
         if (lp.topMargin != desiredTop || lp.bottomMargin != desiredBottom) {
@@ -165,6 +181,7 @@ class ReaderChromeController(
             val systemBars = insets.getInsets(WindowInsetsCompat.Type.systemBars())
             val ime = insets.getInsets(WindowInsetsCompat.Type.ime())
             val imeNowVisible = insets.isVisible(WindowInsetsCompat.Type.ime()) || ime.bottom > 0
+            if (blackBottomBar) view.background = blackStrip(systemBars.bottom)
             view.setPadding(
                 systemBars.left,
                 systemBars.top,
@@ -187,8 +204,8 @@ class ReaderChromeController(
 
     private fun cancelAnimations() {
         binding.appBar.animate().cancel()
-        binding.bottomNav.animate().cancel()
-        binding.chapterNavBar.animate().cancel()
+        binding.bottomBar.animate().cancel()
+        binding.bookProgressBar.animate().cancel()
     }
 
     private fun fadeOutAndHide(view: View) {
@@ -200,6 +217,5 @@ class ReaderChromeController(
     companion object {
         private const val FADE_MS = 180L
         private const val AUTO_HIDE_DELAY_MS = 2800L
-        private const val CHAPTER_NAV_ALPHA = 0.92f
     }
 }

@@ -232,6 +232,8 @@ class ReaderDatabase(context: Context) :
         val urlsToDelete = mutableListOf<String>()
         for (entry in all) {
             if (!ReaderSessionController.isBookEntryUrl(entry.url)) {
+                // Videos and courses saved by older versions are hidden, not erased.
+                if ("/videos/" in entry.url || "/course/" in entry.url) continue
                 urlsToDelete.add(entry.url)
                 continue
             }
@@ -267,7 +269,6 @@ class ReaderDatabase(context: Context) :
             for (i in 0 until arr.length()) {
                 val item = arr.optJSONObject(i) ?: continue
                 val depth = item.optInt("depth", 0).coerceAtLeast(0)
-                if (depth > 0) continue
                 val file = item.optString("file").lowercase()
                 val itemUrl = item.optString("url")
                 if (file.isNotBlank() && itemUrl.isNotBlank()) {
@@ -286,9 +287,8 @@ class ReaderDatabase(context: Context) :
                 chapterUrl = url,
                 chapterPercent = chapterPercent,
                 bookTocBookKey = obj.optString("bookKey", bookKey),
-                bookChapters = chapters,
-                fallbackToc = emptyList()
-            )
+                bookChapters = chapters
+            ) ?: chapterPercent.coerceIn(0, 100)
         }.getOrElse { chapterPercent.coerceIn(0, 100) }
     }
 
@@ -336,6 +336,15 @@ class ReaderDatabase(context: Context) :
                 arrayOf(cleanUrl)
             ).use { c ->
                 if (c.moveToFirst()) return c.getInt(0)
+            }
+        }
+        // Saved under another library's address or book slug.
+        val chapter = ReaderSessionController.canonicalChapterKey(cleanUrl)
+        for (table in listOf(TABLE_HISTORY, TABLE_BOOKMARKS)) {
+            readableDatabase.rawQuery("SELECT url, scroll_percent FROM $table", null).use { c ->
+                while (c.moveToNext()) {
+                    if (ReaderSessionController.canonicalChapterKey(c.getString(0)) == chapter) return c.getInt(1)
+                }
             }
         }
         return 0

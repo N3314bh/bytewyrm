@@ -17,14 +17,20 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.browser.customtabs.CustomTabsIntent
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import app.libraryproxyreader.auth.AuthController
+import app.libraryproxyreader.auth.SessionConfirmer
+import app.libraryproxyreader.auth.SessionMonitor
+import app.libraryproxyreader.data.BookDetailsRepository
 import app.libraryproxyreader.data.BookTitleResolver
 import app.libraryproxyreader.data.ReaderDatabase
 import app.libraryproxyreader.data.ReaderPreferences
 import app.libraryproxyreader.data.SecureCredentials
 import app.libraryproxyreader.databinding.ActivityMainBinding
+import app.libraryproxyreader.reader.BookDetails
+import app.libraryproxyreader.reader.BookPreview
 import app.libraryproxyreader.reader.ChapterCache
 import app.libraryproxyreader.reader.ReaderSessionController
 import app.libraryproxyreader.ui.BookCoverLoader
+import app.libraryproxyreader.ui.BookDetailsController
 import app.libraryproxyreader.ui.LibraryHomeController
 import app.libraryproxyreader.ui.ReaderChromeController
 import app.libraryproxyreader.ui.ReaderController
@@ -46,6 +52,7 @@ import app.libraryproxyreader.web.ReaderScriptInjector
  * - [AuthController]: library sign-in gate, prompts and auto-login
  * - [ReaderController]: native chapter reader
  * - [SearchController] / [LibraryHomeController]: native search and home screens
+ * - [BookDetailsController]: the book page between choosing a book and reading it
  * - [ReaderChromeController]: insets, fullscreen and auto-hiding bars
  *
  * The activity itself owns lifecycle, mode switching ([setUiMode]), the central URL router
@@ -61,12 +68,17 @@ class MainActivity : AppCompatActivity(), AppNavigator {
     private lateinit var engine: HiddenEngine
     private lateinit var chrome: ReaderChromeController
     private lateinit var auth: AuthController
+    private lateinit var sessionMonitor: SessionMonitor
     private lateinit var reader: ReaderController
     private lateinit var search: SearchController
     private lateinit var home: LibraryHomeController
+    private lateinit var bookDetails: BookDetailsController
+    private val bookDetailsRepository = BookDetailsRepository()
     private lateinit var engineRouter: EngineEventRouter
 
     private var bookmarkMenuItem: MenuItem? = null
+    /** Where Back leads from the book page. */
+    private var detailsReturnMode = UiMode.HOME
 
     /** Bookmarks/History/Settings return here, optionally with a URL to open. */
     private val openUrlLauncher = registerForActivityResult(
@@ -74,7 +86,7 @@ class MainActivity : AppCompatActivity(), AppNavigator {
     ) { result ->
         val url = result.data?.getStringExtra(EXTRA_OPEN_URL)
         if (!url.isNullOrBlank()) {
-            openUrl(url)
+            if (result.data?.getBooleanExtra(EXTRA_SHOW_BOOK_PAGE, false) == true) openBook(url) else openUrl(url)
         }
         applyKeepScreenOn()
         applyReaderStyles()
@@ -102,6 +114,7 @@ class MainActivity : AppCompatActivity(), AppNavigator {
         reader.setup()
         search.setup()
         home.setup()
+        bookDetails.setup()
         setupBottomNav()
         binding.btnBannerRelogin.setOnClickListener { auth.reauthViaLibraryPortal() }
         setupBackNavigation()
@@ -117,7 +130,7 @@ class MainActivity : AppCompatActivity(), AppNavigator {
             binding = binding,
             state = state,
             isChapterNavLoading = { reader.isChapterNavLoading },
-            onFullscreenExited = { reader.updateChapterNavVisibility(state.currentUrl) }
+            onBarsRestored = { reader.updateChapterNavVisibility(state.currentUrl) }
         )
         auth = AuthController(
             activity = this,
@@ -127,9 +140,12 @@ class MainActivity : AppCompatActivity(), AppNavigator {
             state = state,
             engine = engine,
             navigator = this,
+            bookPageUrl = { bookDetails.bookUrl },
             onStartingLogin = {
                 reader.clearPreloadQueue()
                 reader.setChapterNavLoading(false)
+                sessionMonitor.abandonCheck()
+                search.requeue()
             },
             onConsumePendingSearch = { run ->
                 val req = search.pendingRequest
@@ -138,17 +154,29 @@ class MainActivity : AppCompatActivity(), AppNavigator {
                     search.runOnEngine(req)
                     true
                 } else {
+                    if (req != null) search.cancel()
                     false
                 }
             }
         )
+        sessionMonitor = SessionMonitor(prefs, auth, SessionConfirmer(this)) { binding.webView.settings.userAgentString }
         reader = ReaderController(
             this, binding, prefs, db, state, engine, chrome, navigator = this,
             isEngineReserved = { auth.isSilentLogin }
         )
-        search = SearchController(this, binding, prefs, db, engine, auth, navigator = this)
+        search = SearchController(
+            this, binding, prefs, engine, auth, navigator = this,
+            onSearchFailed = { sessionMonitor.checkNow() }
+        )
         home = LibraryHomeController(
             this, binding, prefs, db, state, BookTitleResolver(db), auth, search, navigator = this
+        )
+        bookDetails = BookDetailsController(
+            this, binding.bookDetails, prefs, db, bookDetailsRepository, navigator = this,
+            userAgent = { binding.webView.settings.userAgentString },
+            requireSignIn = { auth.requireAuthenticated() },
+            isSignedIn = { auth.isAuthenticated },
+            onLoadFailed = { sessionMonitor.checkNow() }
         )
         engineRouter = EngineEventRouter(
             this, binding, prefs, db, state, engine, auth, reader, search, navigator = this
@@ -174,13 +202,22 @@ class MainActivity : AppCompatActivity(), AppNavigator {
             else -> {
                 DeepLinks.extractTargetUrl(intent, prefs.lastOreillyOrigin)
                     ?.takeIf { it.isNotBlank() }
-                    ?.let { auth.pendingDeepLinkUrl = it }
+                    ?.let { if (isUnsupportedMedia(it)) showBooksOnly() else auth.pendingDeepLinkUrl = it }
                 auth.isAuthenticated = false
                 showLibraryHome()
                 auth.showAuthRequiredPrompt()
             }
         }
     }
+
+    private fun isUnsupportedMedia(url: String): Boolean {
+        val uri = Uri.parse(url)
+        val path = uri.path.orEmpty()
+        return UrlUtils.isOreillyHost(uri.host?.lowercase().orEmpty()) &&
+            (path.startsWith("/videos/", ignoreCase = true) || path.startsWith("/course/", ignoreCase = true))
+    }
+
+    private fun showBooksOnly() = Toast.makeText(this, R.string.books_only, Toast.LENGTH_SHORT).show()
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
@@ -191,6 +228,10 @@ class MainActivity : AppCompatActivity(), AppNavigator {
     /** Opens an O'Reilly deep link (deferring it until sign-in if needed). Returns false if [intent] isn't one. */
     private fun handleIncomingIntent(intent: Intent?): Boolean {
         val targetUrl = DeepLinks.extractTargetUrl(intent, prefs.lastOreillyOrigin) ?: return false
+        if (isUnsupportedMedia(targetUrl)) {
+            showBooksOnly()
+            return false
+        }
         if (!auth.isAuthenticated) {
             auth.pendingDeepLinkUrl = targetUrl
             if (state.uiMode != UiMode.AUTH) {
@@ -208,14 +249,18 @@ class MainActivity : AppCompatActivity(), AppNavigator {
         updateBookmarkIcon()
         if (state.uiMode == UiMode.HOME) {
             home.refresh()
+        } else if (state.uiMode == UiMode.DETAILS) {
+            bookDetails.refresh()
         }
         if (prefs.hasConfiguredPortal && !auth.isAuthenticated && !auth.isLoginInProgress) {
             auth.showAuthRequiredPrompt()
         }
+        sessionMonitor.start()
     }
 
     override fun onPause() {
         super.onPause()
+        sessionMonitor.stop()
         CookieManager.getInstance().flush()
         // Not state.currentScrollPercent: it is reset to 0 while the next chapter is loading.
         reader.flushProgress()
@@ -228,6 +273,7 @@ class MainActivity : AppCompatActivity(), AppNavigator {
         chrome.release()
         reader.release()
         auth.release()
+        bookDetailsRepository.release()
         CookieManager.getInstance().flush()
         binding.webView.destroy()
         super.onDestroy()
@@ -255,11 +301,13 @@ class MainActivity : AppCompatActivity(), AppNavigator {
     // region Mode switching
 
     override fun setUiMode(mode: UiMode) {
+        val previousMode = state.uiMode
         state.uiMode = mode
         engine.setBlockNetworkImage(mode != UiMode.AUTH && !auth.isSilentLogin)
         binding.libraryHomeContainer.visibility = visibleIf(mode == UiMode.HOME)
         binding.searchResultsContainer.visibility = visibleIf(mode == UiMode.SEARCH)
         binding.readerRecyclerView.visibility = visibleIf(mode == UiMode.READER)
+        binding.bookDetails.root.visibility = visibleIf(mode == UiMode.DETAILS)
         binding.swipeRefresh.visibility = if (mode == UiMode.AUTH) {
             // Show the engine only for library login pages, never O'Reilly's own UI.
             val engineUrl = engine.pageUrl
@@ -277,6 +325,8 @@ class MainActivity : AppCompatActivity(), AppNavigator {
         binding.bottomNav.menu.findItem(R.id.nav_toc)?.isVisible = inBook
         binding.bottomNav.menu.findItem(R.id.nav_reader)?.isVisible = inBook
         binding.bottomNav.menu.findItem(R.id.nav_search)?.isVisible = !inBook
+        binding.btnPrevChapter.visibility = visibleIf(inBook)
+        binding.btnNextChapter.visibility = visibleIf(inBook)
         if (!inBook) {
             reader.onLeaveReader()
             chrome.resetForNonReaderMode()
@@ -284,7 +334,6 @@ class MainActivity : AppCompatActivity(), AppNavigator {
 
         when (mode) {
             UiMode.HOME -> {
-                binding.chapterNavBar.visibility = View.GONE
                 binding.bookProgressBar.visibility = View.GONE
                 binding.progressBar.visibility = View.GONE
                 binding.toolbar.title = getString(R.string.app_name)
@@ -293,20 +342,32 @@ class MainActivity : AppCompatActivity(), AppNavigator {
                 home.refresh()
             }
             UiMode.SEARCH -> {
-                binding.chapterNavBar.visibility = View.GONE
                 binding.bookProgressBar.visibility = View.GONE
-                binding.toolbar.title = "Search"
+                binding.toolbar.title = "Search books"
                 binding.toolbar.subtitle = null
                 binding.bottomNav.menu.findItem(R.id.nav_search)?.isChecked = true
+            }
+            UiMode.DETAILS -> {
+                binding.bookProgressBar.visibility = View.GONE
+                binding.progressBar.visibility = View.GONE
+                binding.toolbar.title = getString(R.string.title_book_details)
+                binding.toolbar.subtitle = null
             }
             UiMode.AUTH -> {
                 binding.bookProgressBar.visibility = View.GONE
             }
             UiMode.READER -> {
+                if (previousMode != UiMode.READER) {
+                    // Don't leave the other screen's title up while the chapter loads.
+                    binding.toolbar.title = state.currentTitle
+                    binding.toolbar.subtitle = null
+                }
                 chrome.setReaderChromeVisible(true, scheduleAutoHide = true)
                 reader.refreshNavState()
             }
         }
+        auth.onUiModeChanged()
+        invalidateOptionsMenu()
         chrome.updateContentContainerMargins()
     }
 
@@ -331,11 +392,53 @@ class MainActivity : AppCompatActivity(), AppNavigator {
     // region Navigation
 
     /**
-     * Central URL router. O'Reilly chapters open in the native reader (rewritten onto the active
-     * library origin); other O'Reilly pages are never shown; library portal / SSO pages open in
-     * the engine WebView. Nothing but the portal is reachable without a signed-in session.
+     * Central URL router. O'Reilly book overviews open the native book page and chapters the
+     * native reader (both rewritten onto the active library origin); other O'Reilly pages are
+     * never shown; library portal / SSO pages open in the engine WebView. Nothing but the portal
+     * is reachable without a signed-in session.
      */
-    override fun openUrl(url: String) {
+    override fun openUrl(url: String) = route(url, showBookPage = true)
+
+    override fun readUrl(url: String) = route(url, showBookPage = false)
+
+    override fun openBook(url: String, preview: BookPreview) {
+        val overview = BookDetails.overviewUrl(UrlUtils.normalizeUrl(url))
+        if (overview.isBlank() || !UrlUtils.isOreillyHost(UrlUtils.hostOf(overview))) {
+            openUrl(url)
+            return
+        }
+        val target = ReaderSessionController.rewriteToActiveOrigin(overview, prefs.lastOreillyOrigin)
+        if (!auth.isAuthenticated) {
+            auth.openAfterSignIn(target, read = false)
+            auth.showAuthRequiredPrompt()
+            return
+        }
+        // A search still waiting for a reply must not pull the user back off the book page.
+        search.cancel()
+        reader.flushProgress()
+        when (state.uiMode) {
+            UiMode.HOME, UiMode.SEARCH -> detailsReturnMode = state.uiMode
+            // A reader still loading would come back blank: keep the earlier screen instead.
+            UiMode.READER -> if (reader.hasContent) detailsReturnMode = UiMode.READER
+            // Already on the book page, or back from signing in: Back leads where it did.
+            UiMode.DETAILS, UiMode.AUTH -> Unit
+        }
+        setUiMode(UiMode.DETAILS)
+        bookDetails.show(target, preview)
+    }
+
+    private fun leaveBookPage() {
+        when {
+            detailsReturnMode == UiMode.SEARCH && auth.isAuthenticated -> search.openScreen()
+            detailsReturnMode == UiMode.READER && auth.isAuthenticated && reader.hasContent -> {
+                setUiMode(UiMode.READER)
+                reader.showProgressSubtitle()
+            }
+            else -> showLibraryHome()
+        }
+    }
+
+    private fun route(url: String, showBookPage: Boolean) {
         val rawNormalized = UrlUtils.normalizeUrl(url)
         val isChapter = UrlUtils.isOreillyHost(UrlUtils.hostOf(rawNormalized)) &&
             rawNormalized.contains("/library/view/", ignoreCase = true) &&
@@ -353,13 +456,26 @@ class MainActivity : AppCompatActivity(), AppNavigator {
 
         if (!auth.isPortalLoginTarget(normalized) && !auth.isAuthenticated) {
             if (isChapter) {
-                auth.pendingResumeUrl = normalized
+                val isBookPage = showBookPage && ReaderSessionController.isBookOverviewUrl(normalized)
+                auth.openAfterSignIn(normalized, read = !isBookPage)
             }
             auth.showAuthRequiredPrompt()
             return
         }
 
+        if (isUnsupportedMedia(normalized)) {
+            showBooksOnly()
+            // HOME is also the mode before any screen has been shown (cold start from a link).
+            if (state.uiMode == UiMode.HOME || state.uiMode == UiMode.AUTH) showLibraryHome()
+            return
+        }
+
         if (isChapter) {
+            if (showBookPage && ReaderSessionController.isBookOverviewUrl(normalized)) {
+                openBook(normalized)
+                return
+            }
+            search.cancel()
             reader.openChapter(normalized, fragment)
             return
         }
@@ -379,7 +495,9 @@ class MainActivity : AppCompatActivity(), AppNavigator {
         engine.clearRequest()
         reader.clearPreloadQueue()
         reader.setChapterNavLoading(false)
+        sessionMonitor.abandonCheck()
         showWebView()
+        auth.showLoginProgress()
         engine.loadUrl(normalized)
     }
 
@@ -397,9 +515,10 @@ class MainActivity : AppCompatActivity(), AppNavigator {
     }
 
     private fun openCurrentInExternalBrowser() {
-        if (state.currentUrl.isBlank()) return
+        val url = if (state.uiMode == UiMode.DETAILS) bookDetails.bookUrl else state.currentUrl
+        if (url.isBlank()) return
         runCatching {
-            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(state.currentUrl)))
+            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
         }
     }
 
@@ -416,8 +535,12 @@ class MainActivity : AppCompatActivity(), AppNavigator {
     }
 
     override fun refreshLibraryHomeIfShowing() {
-        if (state.uiMode == UiMode.HOME && !isFinishing && !isDestroyed) {
+        if (isFinishing || isDestroyed) return
+        if (state.uiMode == UiMode.HOME) {
             home.refresh()
+        } else if (state.uiMode == UiMode.DETAILS) {
+            // Called after a silent sign-in, so a book page that failed can load now.
+            bookDetails.retryIfFailed()
         }
     }
 
@@ -431,7 +554,11 @@ class MainActivity : AppCompatActivity(), AppNavigator {
                         showLibraryHome()
                         auth.showAuthRequiredPrompt()
                     }
-                    state.uiMode != UiMode.HOME -> showLibraryHome()
+                    state.uiMode == UiMode.DETAILS -> leaveBookPage()
+                    state.uiMode != UiMode.HOME -> {
+                        if (state.uiMode == UiMode.SEARCH) search.cancel()
+                        showLibraryHome()
+                    }
                     else -> {
                         isEnabled = false
                         onBackPressedDispatcher.onBackPressed()
@@ -471,6 +598,14 @@ class MainActivity : AppCompatActivity(), AppNavigator {
         return true
     }
 
+    override fun onPrepareOptionsMenu(menu: Menu): Boolean {
+        // Both act on the page being read, which the book page isn't.
+        val onPage = state.uiMode != UiMode.DETAILS
+        menu.findItem(R.id.action_bookmark)?.isVisible = onPage
+        menu.findItem(R.id.action_fullscreen)?.isVisible = onPage
+        return super.onPrepareOptionsMenu(menu)
+    }
+
     override fun onOptionsItemSelected(item: MenuItem): Boolean = when (item.itemId) {
         R.id.action_bookmark -> {
             toggleBookmark()
@@ -487,6 +622,7 @@ class MainActivity : AppCompatActivity(), AppNavigator {
         binding.bottomNav.setOnItemSelectedListener { item ->
             when (item.itemId) {
                 R.id.nav_home -> {
+                    search.cancel()
                     showLibraryHome()
                     if (!auth.isAuthenticated && prefs.hasConfiguredPortal) {
                         auth.showAuthRequiredPrompt()
@@ -538,7 +674,9 @@ class MainActivity : AppCompatActivity(), AppNavigator {
                     1 -> if (auth.requireAuthenticated()) openHistory()
                     2 -> if (auth.requireAuthenticated()) chrome.setFullscreen(!chrome.isFullscreen)
                     3 -> auth.reauthViaLibraryPortal()
-                    4 -> if (state.uiMode == UiMode.READER) {
+                    4 -> if (state.uiMode == UiMode.DETAILS) {
+                        if (auth.requireAuthenticated()) bookDetails.reload()
+                    } else if (state.uiMode == UiMode.READER) {
                         if (auth.requireAuthenticated()) reader.reloadCurrentChapter()
                     } else if (state.uiMode == UiMode.AUTH || auth.requireAuthenticated()) {
                         engine.reload()
@@ -574,5 +712,7 @@ class MainActivity : AppCompatActivity(), AppNavigator {
 
     companion object {
         const val EXTRA_OPEN_URL = "extra_open_url"
+        /** With [EXTRA_OPEN_URL]: show the book's page instead of opening the URL. */
+        const val EXTRA_SHOW_BOOK_PAGE = "extra_show_book_page"
     }
 }

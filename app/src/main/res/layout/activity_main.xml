@@ -58,7 +58,7 @@
                                 android:layout_marginStart="12dp"
                                 android:layout_weight="1"
                                 android:background="@null"
-                                android:hint="Search books, videos, topics…"
+                                android:hint="Search books and topics…"
                                 android:imeOptions="actionSearch"
                                 android:importantForAutofill="no"
                                 android:inputType="text"
@@ -204,7 +204,7 @@
                             android:layout_marginStart="10dp"
                             android:layout_weight="1"
                             android:background="@null"
-                            android:hint="Search books, videos, courses, authors…"
+                            android:hint="Search books, authors, topics…"
                             android:imeOptions="actionSearch"
                             android:importantForAutofill="no"
                             android:inputType="text"
@@ -227,69 +227,23 @@
                     </LinearLayout>
                 </com.google.android.material.card.MaterialCardView>
 
-                <HorizontalScrollView
-                    android:layout_width="match_parent"
+                <com.google.android.material.chip.Chip
+                    android:id="@+id/chipBooksOnly"
+                    style="@style/Widget.Material3.Chip.Filter"
+                    android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
                     android:layout_marginTop="10dp"
-                    android:scrollbars="none">
-
-                    <com.google.android.material.chip.ChipGroup
-                        android:id="@+id/chipGroupSearchFormat"
-                        android:layout_width="wrap_content"
-                        android:layout_height="wrap_content"
-                        app:selectionRequired="true"
-                        app:singleLine="true"
-                        app:singleSelection="true">
-
-                        <com.google.android.material.chip.Chip
-                            android:id="@+id/chipFormatAll"
-                            style="@style/Widget.Material3.Chip.Filter"
-                            android:layout_width="wrap_content"
-                            android:layout_height="wrap_content"
-                            android:checked="true"
-                            android:text="All" />
-
-                        <com.google.android.material.chip.Chip
-                            android:id="@+id/chipFormatBook"
-                            style="@style/Widget.Material3.Chip.Filter"
-                            android:layout_width="wrap_content"
-                            android:layout_height="wrap_content"
-                            android:text="Books" />
-
-                        <com.google.android.material.chip.Chip
-                            android:id="@+id/chipFormatVideo"
-                            style="@style/Widget.Material3.Chip.Filter"
-                            android:layout_width="wrap_content"
-                            android:layout_height="wrap_content"
-                            android:text="Videos" />
-
-                        <com.google.android.material.chip.Chip
-                            android:id="@+id/chipFormatCourse"
-                            style="@style/Widget.Material3.Chip.Filter"
-                            android:layout_width="wrap_content"
-                            android:layout_height="wrap_content"
-                            android:text="Courses" />
-
-                        <com.google.android.material.chip.Chip
-                            android:id="@+id/chipFormatAudio"
-                            style="@style/Widget.Material3.Chip.Filter"
-                            android:layout_width="wrap_content"
-                            android:layout_height="wrap_content"
-                            android:text="Audio" />
-
-                        <com.google.android.material.chip.Chip
-                            android:id="@+id/chipFormatPlaylist"
-                            style="@style/Widget.Material3.Chip.Filter"
-                            android:layout_width="wrap_content"
-                            android:layout_height="wrap_content"
-                            android:text="Playlists" />
-                    </com.google.android.material.chip.ChipGroup>
-                </HorizontalScrollView>
+                    android:checkable="true"
+                    android:checked="true"
+                    android:clickable="false"
+                    android:focusable="false"
+                    android:text="@string/search_books_only_label"
+                    app:ensureMinTouchTargetSize="false" />
 
                 <LinearLayout
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
-                    android:layout_marginTop="4dp"
+                    android:layout_marginTop="10dp"
                     android:layout_marginBottom="6dp"
                     android:gravity="center_vertical"
                     android:orientation="horizontal">
@@ -342,6 +296,16 @@
                         android:clipToPadding="false"
                         android:paddingBottom="8dp" />
 
+                    <com.google.android.material.progressindicator.CircularProgressIndicator
+                        android:id="@+id/searchSpinner"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:layout_gravity="center"
+                        android:contentDescription="@string/loading"
+                        android:indeterminate="true"
+                        android:visibility="gone"
+                        app:indicatorColor="@color/oreilly_red" />
+
                     <TextView
                         android:id="@+id/emptySearchResults"
                         android:layout_width="match_parent"
@@ -349,11 +313,22 @@
                         android:layout_gravity="top|center_horizontal"
                         android:gravity="center"
                         android:padding="24dp"
-                        android:text="Search O'Reilly books, videos, courses, and topics."
+                        android:text="Search O'Reilly books."
                         android:textAppearance="@style/TextAppearance.Material3.BodyMedium"
                         android:textColor="?android:attr/textColorSecondary"
                         android:visibility="gone" />
                 </FrameLayout>
+
+                <com.google.android.material.progressindicator.CircularProgressIndicator
+                    android:id="@+id/loadMoreSpinner"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_gravity="center_horizontal"
+                    android:layout_marginBottom="8dp"
+                    android:contentDescription="@string/loading"
+                    android:indeterminate="true"
+                    android:visibility="gone"
+                    app:indicatorColor="@color/oreilly_red" />
 
                 <com.google.android.material.button.MaterialButton
                     android:id="@+id/btnSearchLoadMore"
@@ -366,6 +341,14 @@
                     android:visibility="gone" />
             </LinearLayout>
 
+            <!-- Book page: details and Start / Resume, between choosing a book and reading it. -->
+            <include
+                android:id="@+id/bookDetails"
+                layout="@layout/view_book_details"
+                android:layout_width="match_parent"
+                android:layout_height="match_parent"
+                android:visibility="gone" />
+
             <!-- Hybrid Native Chapter Reader (zero Chromium renderer during reading) -->
             <androidx.recyclerview.widget.RecyclerView
                 android:id="@+id/readerRecyclerView"
@@ -373,7 +356,7 @@
                 android:layout_height="match_parent"
                 android:clipToPadding="false"
                 android:paddingTop="?attr/actionBarSize"
-                android:paddingBottom="88dp"
+                android:paddingBottom="64dp"
                 android:scrollbars="vertical"
                 android:visibility="gone" />
 
@@ -388,6 +371,28 @@
                     android:layout_width="match_parent"
                     android:layout_height="match_parent" />
             </androidx.swiperefreshlayout.widget.SwipeRefreshLayout>
+
+            <!-- Page and chapter loading. -->
+            <com.google.android.material.progressindicator.CircularProgressIndicator
+                android:id="@+id/progressBar"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_gravity="center"
+                android:contentDescription="@string/loading"
+                android:indeterminate="true"
+                android:visibility="gone"
+                app:indicatorColor="@color/oreilly_red" />
+
+            <!-- Spins for a whole library sign-in; see AuthController.showLoginProgress. -->
+            <com.google.android.material.progressindicator.CircularProgressIndicator
+                android:id="@+id/loginSpinner"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_gravity="center"
+                android:contentDescription="@string/signing_in"
+                android:indeterminate="true"
+                android:visibility="gone"
+                app:indicatorColor="@color/oreilly_red" />
 
     </FrameLayout>
 
@@ -411,16 +416,6 @@
                 app:subtitleTextAppearance="@style/TextAppearance.Material3.BodySmall"
                 app:title="@string/app_name"
                 app:titleTextAppearance="@style/TextAppearance.Material3.TitleMedium" />
-
-            <com.google.android.material.progressindicator.LinearProgressIndicator
-                android:id="@+id/progressBar"
-                android:layout_width="match_parent"
-                android:layout_height="3dp"
-                android:indeterminate="false"
-                android:max="100"
-                android:visibility="gone"
-                app:indicatorColor="@color/oreilly_red"
-                app:trackThickness="3dp" />
         </com.google.android.material.appbar.AppBarLayout>
 
         <LinearLayout
@@ -460,53 +455,7 @@
         android:clipChildren="false"
         android:orientation="vertical">
 
-        <!-- Subtle floating chapter Prev/Next bar for reader mode -->
-        <com.google.android.material.card.MaterialCardView
-            android:id="@+id/chapterNavBar"
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:layout_gravity="center_horizontal"
-            android:layout_marginBottom="12dp"
-            android:alpha="0.92"
-            android:visibility="gone"
-            app:cardCornerRadius="24dp"
-            app:cardElevation="3dp">
-
-            <LinearLayout
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:gravity="center_vertical"
-                android:orientation="horizontal"
-                android:paddingHorizontal="6dp"
-                android:paddingVertical="2dp">
-
-                <com.google.android.material.button.MaterialButton
-                    android:id="@+id/btnPrevChapter"
-                    style="@style/Widget.Material3.Button.TextButton"
-                    android:layout_width="wrap_content"
-                    android:layout_height="36dp"
-                    android:minWidth="0dp"
-                    android:paddingHorizontal="12dp"
-                    android:text="‹ Prev"
-                    android:textSize="13sp" />
-
-                <View
-                    android:layout_width="1dp"
-                    android:layout_height="18dp"
-                    android:background="?attr/colorOutlineVariant" />
-
-                <com.google.android.material.button.MaterialButton
-                    android:id="@+id/btnNextChapter"
-                    style="@style/Widget.Material3.Button.TextButton"
-                    android:layout_width="wrap_content"
-                    android:layout_height="36dp"
-                    android:minWidth="0dp"
-                    android:paddingHorizontal="12dp"
-                    android:text="Next ›"
-                    android:textSize="13sp" />
-            </LinearLayout>
-        </com.google.android.material.card.MaterialCardView>
-
+        <!-- Position in the whole book; fades with the other reader controls. -->
         <com.google.android.material.progressindicator.LinearProgressIndicator
             android:id="@+id/bookProgressBar"
             android:layout_width="match_parent"
@@ -519,12 +468,48 @@
             app:trackColor="?attr/colorOutlineVariant"
             app:trackThickness="3dp" />
 
-        <com.google.android.material.bottomnavigation.BottomNavigationView
-            android:id="@+id/bottomNav"
+        <!-- One compact bar: the menu, with chapter arrows at its ends while reading. -->
+        <LinearLayout
+            android:id="@+id/bottomBar"
             android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            app:labelVisibilityMode="unlabeled"
-            app:menu="@menu/bottom_nav_menu" />
+            android:layout_height="52dp"
+            android:background="?attr/colorSurfaceContainer"
+            android:orientation="horizontal">
+
+            <ImageButton
+                android:id="@+id/btnPrevChapter"
+                android:layout_width="48dp"
+                android:layout_height="match_parent"
+                android:background="?attr/selectableItemBackgroundBorderless"
+                android:contentDescription="@string/action_previous_chapter"
+                android:src="@drawable/ic_chevron_left"
+                android:visibility="gone"
+                app:tint="?attr/colorOnSurfaceVariant" />
+
+            <com.google.android.material.bottomnavigation.BottomNavigationView
+                android:id="@+id/bottomNav"
+                android:layout_width="0dp"
+                android:layout_height="match_parent"
+                android:layout_weight="1"
+                android:background="@android:color/transparent"
+                android:minHeight="0dp"
+                app:elevation="0dp"
+                app:itemIconSize="20dp"
+                app:itemPaddingBottom="10dp"
+                app:itemPaddingTop="10dp"
+                app:labelVisibilityMode="unlabeled"
+                app:menu="@menu/bottom_nav_menu" />
+
+            <ImageButton
+                android:id="@+id/btnNextChapter"
+                android:layout_width="48dp"
+                android:layout_height="match_parent"
+                android:background="?attr/selectableItemBackgroundBorderless"
+                android:contentDescription="@string/action_next_chapter"
+                android:src="@drawable/ic_chevron_right"
+                android:visibility="gone"
+                app:tint="?attr/colorOnSurfaceVariant" />
+        </LinearLayout>
     </LinearLayout>
 
     <com.google.android.material.floatingactionbutton.ExtendedFloatingActionButton

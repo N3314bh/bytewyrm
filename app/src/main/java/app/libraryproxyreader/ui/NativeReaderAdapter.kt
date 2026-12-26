@@ -47,6 +47,10 @@ class NativeReaderAdapter(
 
     private val items = mutableListOf<ReaderBlock>()
 
+    /** Changes whenever blocks are added or replaced, so cached positions can tell. */
+    var contentVersion = 0
+        private set
+
     private data class TextKey(
         val chapterUrl: String,
         val html: String,
@@ -61,6 +65,7 @@ class NativeReaderAdapter(
     }
 
     fun setBlocks(newBlocks: List<ReaderBlock>) {
+        contentVersion++
         items.clear()
         items.addAll(newBlocks)
         notifyDataSetChanged()
@@ -69,6 +74,7 @@ class NativeReaderAdapter(
     fun appendBlocks(newBlocks: List<ReaderBlock>) {
         if (newBlocks.isEmpty()) return
         val start = items.size
+        contentVersion++
         items.addAll(newBlocks)
         notifyItemRangeInserted(start, newBlocks.size)
         if (start > 0) notifyItemChanged(start - 1, PAYLOAD_SPACING)
@@ -77,6 +83,7 @@ class NativeReaderAdapter(
     fun prependBlocks(newBlocks: List<ReaderBlock>) {
         if (newBlocks.isEmpty()) return
         val hadItems = items.isNotEmpty()
+        contentVersion++
         items.addAll(0, newBlocks)
         notifyItemRangeInserted(0, newBlocks.size)
         if (hadItems) notifyItemChanged(newBlocks.size, PAYLOAD_SPACING)
@@ -116,9 +123,25 @@ class NativeReaderAdapter(
         }
     }
 
+    /** [ReaderSessionController.findBlockPositions] over the blocks of [chapterUrl]. */
+    fun findAnchorPositions(chapterUrl: String, anchorIds: List<String>): List<Int> {
+        val target = ReaderSessionController.canonicalChapterKey(chapterUrl)
+        val blockAnchors = items.map { block ->
+            block.anchorIds.takeIf { ReaderSessionController.canonicalChapterKey(block.chapterUrl) == target }
+        }
+        return ReaderSessionController.findBlockPositions(blockAnchors, anchorIds)
+    }
+
     fun findChapterStartPosition(chapterUrl: String): Int {
         val targetChapter = ReaderSessionController.canonicalChapterKey(chapterUrl)
         return items.indexOfFirst {
+            ReaderSessionController.canonicalChapterKey(it.chapterUrl) == targetChapter
+        }
+    }
+
+    fun findChapterEndPosition(chapterUrl: String): Int {
+        val targetChapter = ReaderSessionController.canonicalChapterKey(chapterUrl)
+        return items.indexOfLast {
             ReaderSessionController.canonicalChapterKey(it.chapterUrl) == targetChapter
         }
     }

@@ -48,7 +48,7 @@ class BookTitleResolver(private val db: ReaderDatabase) {
         Thread {
             var updatedAny = false
             for ((bookKey, isbn, slug) in toFetch) {
-                val apiUrl = "$origin/api/v2/search/?query=${Uri.encode(isbn)}&limit=1"
+                val apiUrl = "$origin/api/v2/search/?query=${Uri.encode(isbn)}&limit=1&formats=book"
                 val resolvedTitle = fetchFullBookTitle(apiUrl)
                 if (!resolvedTitle.isNullOrBlank()) {
                     db.updateHistoryTitleByKey(bookKey, resolvedTitle)

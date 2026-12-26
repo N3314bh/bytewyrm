@@ -49,22 +49,9 @@
                 android:orientation="horizontal">
 
                 <TextView
-                    android:id="@+id/txtFormatBadge"
-                    android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
-                    android:background="@drawable/bg_format_badge"
-                    android:paddingHorizontal="8dp"
-                    android:paddingVertical="2dp"
-                    android:textAllCaps="true"
-                    android:textAppearance="@style/TextAppearance.Material3.LabelSmall"
-                    android:textColor="@color/oreilly_red"
-                    android:textStyle="bold" />
-
-                <TextView
                     android:id="@+id/txtYear"
                     android:layout_width="0dp"
                     android:layout_height="wrap_content"
-                    android:layout_marginStart="8dp"
                     android:layout_weight="1"
                     android:ellipsize="end"
                     android:maxLines="1"

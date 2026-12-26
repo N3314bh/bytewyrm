@@ -122,8 +122,12 @@ class ReaderController(
     private var loadStartedAt = 0L
 
     private var userHasScrolled = false
+    private var headingBlocksKey: Triple<String, List<TocEntry>, Int>? = null
+    private var headingBlocksCache: List<Int> = emptyList()
+    /** Content version and block of the heading last jumped to, until the user drags. */
+    private var jumpedTo: Pair<Int, Int>? = null
     /**
-     * The URL being opened while the "Loading book…" block is on screen, which is not a chapter
+     * The URL being opened while the blank placeholder block is on screen, which is not a chapter
      * and has no reading position.
      */
     private var placeholderUrl: String? = null
@@ -140,10 +144,23 @@ class ReaderController(
             isChapterNavLoading = false
             binding.progressBar.visibility = View.GONE
             updateChapterNavVisibility(state.currentUrl)
+            showBookLoadFailed()
         }
     }
 
     private val isReading: Boolean get() = state.uiMode == UiMode.READER
+
+    /**
+     * False while nothing, or only the blank loading block, is on screen, and after a visible
+     * sign-in has replaced the current URL with its own pages.
+     */
+    val hasContent: Boolean
+        get() = placeholderUrl == null && state.currentUrl.isNotBlank() && adapter.hasChapter(state.currentUrl)
+
+    /** Restores the toolbar's progress line after another screen replaced it. */
+    fun showProgressSubtitle() {
+        binding.toolbar.subtitle = progressSubtitle(state.currentScrollPercent)
+    }
 
     fun setup() {
         setupRecyclerView()
@@ -190,6 +207,7 @@ class ReaderController(
             override fun onScrollStateChanged(recyclerView: RecyclerView, newState: Int) {
                 if (newState == RecyclerView.SCROLL_STATE_DRAGGING) {
                     userHasScrolled = true
+                    jumpedTo = null
                     chrome.hideForUserScroll()
                     checkContinuousChapterBoundary(allowAppend = true, allowPrepend = true)
                 } else if (newState == RecyclerView.SCROLL_STATE_IDLE && userHasScrolled) {
@@ -204,27 +222,125 @@ class ReaderController(
     }
 
     private fun setupChapterNavBar() {
-        binding.btnPrevChapter.setOnClickListener {
-            val target = deriveNavState().prevUrl
-            when {
-                target.isNotBlank() -> openAdjacentChapter(target)
-                state.uiMode == UiMode.AUTH -> engine.evaluate(ReaderScriptInjector.buildPrevChapterScript())
-                else -> Toast.makeText(activity, "You are at the first chapter", Toast.LENGTH_SHORT).show()
+        binding.btnPrevChapter.setOnClickListener { onChapterArrow(-1) }
+        binding.btnNextChapter.setOnClickListener { onChapterArrow(+1) }
+    }
+
+    private fun onChapterArrow(delta: Int) {
+        if (isReading && jumpWithinFile(delta)) return
+        val fileUrl = readingFileUrl()
+        val target = if (
+            fileUrl != null &&
+            ReaderSessionController.canonicalChapterKey(fileUrl) !=
+            ReaderSessionController.canonicalChapterKey(state.currentUrl)
+        ) {
+            val (domPrev, domNext) = chapterCache.linksFor(normalizeCacheKey(fileUrl))
+            val (prev, next) = resolveAdjacent(fileUrl, domPrev, domNext)
+            if (delta > 0) next else prev
+        } else {
+            val nav = deriveNavState()
+            if (delta > 0) nav.nextUrl else nav.prevUrl
+        }
+        if (target.isNotBlank()) {
+            openAdjacentChapter(target)
+        } else {
+            val end = if (delta > 0) "last" else "first"
+            Toast.makeText(activity, "You are at the $end chapter", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    /** Scrolls to the next or previous heading of a file that holds several chapters. */
+    private fun jumpWithinFile(delta: Int): Boolean {
+        val current = readingBlock() ?: return false
+        if (delta < 0 && !binding.readerRecyclerView.canScrollVertically(-1)) return false
+        val fileUrl = readingFileUrl() ?: return false
+        val headings = headingBlocks(fileUrl) ?: return false
+        val target = ReaderSessionController.findAdjacentPosition(headings, current, delta)
+        Log.d(
+            HiddenEngine.TAG,
+            "chapterArrow delta=$delta headings=${headings.size} from=$current to=$target"
+        )
+        if (target == null) return false
+        userHasScrolled = true
+        jumpedTo = adapter.contentVersion to target
+        layoutManager.scrollToPositionWithOffset(target, activity.dp(HEADING_OFFSET_DP))
+        chrome.setReaderChromeVisible(true)
+        return true
+    }
+
+    /**
+     * Block positions of the headings in the current file when it holds several chapters, else
+     * null. Cached because it is read on every scroll and searches every block.
+     */
+    private fun headingBlocks(url: String = state.currentUrl): List<Int>? {
+        val key = Triple(url, chapterToc, adapter.contentVersion)
+        if (key != headingBlocksKey) {
+            headingBlocksKey = key
+            val anchors = ReaderSessionController.findInFileChapterAnchors(url, chapterToc)
+            headingBlocksCache = if (anchors.isEmpty()) {
+                emptyList()
+            } else {
+                adapter.findAnchorPositions(url, anchors.map { Uri.decode(it) }).filter { it >= 0 }
             }
         }
-        binding.btnNextChapter.setOnClickListener {
-            val target = deriveNavState().nextUrl
-            when {
-                target.isNotBlank() -> openAdjacentChapter(target)
-                state.uiMode == UiMode.AUTH -> engine.evaluate(ReaderScriptInjector.buildNextChapterScript())
-                else -> Toast.makeText(activity, "You are at the last chapter", Toast.LENGTH_SHORT).show()
-            }
+        return headingBlocksCache.takeIf { it.isNotEmpty() }
+    }
+
+    /** The block under the line that a jumped-to heading is placed at. */
+    private fun readingBlock(): Int? {
+        val rv = binding.readerRecyclerView
+        val line = rv.paddingTop + activity.dp(HEADING_OFFSET_DP)
+        val view = (0 until rv.childCount).asSequence().map(rv::getChildAt).firstOrNull { it.bottom > line }
+            ?: return null
+        val found = rv.getChildAdapterPosition(view).takeIf { it != RecyclerView.NO_POSITION } ?: return null
+        // At the end of the list a short last section can't be scrolled up to the line.
+        val target = jumpedTo?.takeIf { it.first == adapter.contentVersion }?.second
+        return if (target != null && target > found && !rv.canScrollVertically(1)) target else found
+    }
+
+    /** The TOC entry whose heading the user is under, or -1 if that can't be told. */
+    private fun readingTocIndex(): Int {
+        if (!isReading || placeholderUrl != null) return -1
+        val current = readingBlock() ?: return -1
+        val fileUrl = readingFileUrl() ?: return -1
+        val file = ReaderSessionController.canonicalChapterKey(fileUrl)
+        val anchors = chapterToc.map { Uri.decode(it.url.substringAfter('#', "")) }
+        val positions = adapter.findAnchorPositions(fileUrl, anchors).mapIndexed { index, position ->
+            val inFile = ReaderSessionController.canonicalChapterKey(chapterToc[index].url) == file
+            if (inFile) position else -1
         }
+        return ReaderSessionController.findReadingTocIndex(positions, current)
+    }
+
+    /**
+     * The file under the reading line. Not always state.currentUrl, which follows the top block
+     * and so can still be the previous file.
+     */
+    private fun readingFileUrl(): String? =
+        readingBlock()?.let { adapter.currentBlocks().getOrNull(it)?.chapterUrl }
+
+    /**
+     * Progress through the current chapter of a multi-chapter file, or null before layout. Uses
+     * state.currentUrl like the title does; a reading line already in the next file counts as the
+     * end of this one.
+     */
+    private fun sectionPercent(headings: List<Int>): Int? {
+        val current = readingBlock() ?: return null
+        val first = adapter.findChapterStartPosition(state.currentUrl)
+        val last = adapter.findChapterEndPosition(state.currentUrl)
+        if (first < 0) return null
+        return ReaderSessionController.computeSectionProgress(
+            headings = headings,
+            current = current.coerceIn(first, last),
+            lastVisible = layoutManager.findLastVisibleItemPosition(),
+            firstBlock = first,
+            lastBlock = last
+        )
     }
 
     private fun openAdjacentChapter(url: String) {
         skipNextRestoreScroll = true
-        navigator.openUrl(url)
+        navigator.readUrl(url)
     }
 
     // endregion
@@ -234,6 +350,7 @@ class ReaderController(
     /** Called by MainActivity whenever it switches to a non-reader mode. */
     fun onLeaveReader() {
         flushProgress()
+        binding.progressBar.visibility = View.GONE
         handler.removeCallbacks(chapterNavTimeoutRunnable)
         cancelRequestTimeout()
         isChapterNavLoading = false
@@ -265,7 +382,7 @@ class ReaderController(
         if (isReading && isChapterNavLoading) {
             // The current URL may still be the previous book's: open once the chapter is shown.
             showTocWhenLoaded = true
-            Toast.makeText(activity, "Loading table of contents…", Toast.LENGTH_SHORT).show()
+            binding.progressBar.visibility = View.VISIBLE
             return
         }
         if (isReading && !hasOfficialTocFor(state.currentUrl)) {
@@ -273,7 +390,7 @@ class ReaderController(
             loadBookTocIfNeeded(state.currentUrl, userRequested = true)
             if (tocGate.isPending) {
                 showTocWhenLoaded = true
-                Toast.makeText(activity, "Loading table of contents…", Toast.LENGTH_SHORT).show()
+                binding.progressBar.visibility = View.VISIBLE
                 return
             }
         }
@@ -286,13 +403,24 @@ class ReaderController(
             Toast.makeText(activity, "Couldn't load the table of contents. Tap Contents to retry.", Toast.LENGTH_SHORT).show()
             return
         }
-        val nav = deriveNavState()
+        // The URL only names the file; where the user is within it decides the highlight.
+        val reading = readingTocIndex()
+        val nav = deriveNavState(chapterToc.getOrNull(reading)?.url ?: state.currentUrl)
         TocSheet.show(
             activity = activity,
             entries = chapterToc,
-            activeIndex = nav.activeTocIndex,
+            activeIndex = if (reading >= 0) reading else nav.activeTocIndex,
             subtitle = nav.tocSubtitle,
-            onSelect = { entry -> navigator.openUrl(entry.url) }
+            onSelect = { entry ->
+                // Without an anchor the entry means the top of its file, not the saved place.
+                if ('#' !in entry.url && adapter.hasChapter(entry.url)) {
+                    userHasScrolled = true
+                    jumpedTo = null
+                    layoutManager.scrollToPositionWithOffset(adapter.findChapterStartPosition(entry.url), 0)
+                } else {
+                    navigator.openUrl(entry.url)
+                }
+            }
         )
     }
 
@@ -323,11 +451,12 @@ class ReaderController(
         flushProgress()
         val key = normalizeCacheKey(url)
         if (isReading && fragment != null && adapter.hasChapter(key)) {
+            userHasScrolled = true
             scrollToAnchor(key, fragment, fallbackToChapterStart = true)
             return
         }
         // Still on the loading block: Reload should now retry this URL.
-        if (placeholderUrl != null) placeholderUrl = url
+        if (placeholderUrl != null) showBookLoadingPlaceholder(url)
 
         val isBookOverview = ReaderSessionController.isBookOverviewUrl(url)
         val switchingBook = state.currentUrl.isNotBlank() &&
@@ -367,7 +496,7 @@ class ReaderController(
         } else {
             engine.activeToken?.let { scheduleRequestTimeout(it, HiddenLoadPurpose.DISPLAY) }
         }
-        if (switchingBook) {
+        if (switchingBook || state.currentUrl.isBlank()) {
             showBookLoadingPlaceholder(url)
         }
         if (!isReading) {
@@ -376,7 +505,6 @@ class ReaderController(
         // Keep the native reader visible while the hidden engine fetches the chapter.
         setChapterNavLoading(true)
         binding.progressBar.visibility = View.VISIBLE
-        binding.progressBar.progress = 15
 
         if (isBookOverview) {
             engine.loadUrl(url)
@@ -399,7 +527,14 @@ class ReaderController(
     private fun showBookLoadingPlaceholder(url: String) {
         binding.readerRecyclerView.setBackgroundColor(adapter.currentPalette().background)
         placeholderUrl = url
-        adapter.setBlocks(listOf(ReaderBlock.Paragraph(chapterUrl = url, html = "<i>Loading book…</i>")))
+        adapter.setBlocks(listOf(ReaderBlock.Paragraph(chapterUrl = url, html = "")))
+    }
+
+    /** Explains the blank loading block when a new book couldn't be opened. */
+    private fun showBookLoadFailed() {
+        val url = placeholderUrl ?: return
+        val message = "<i>Couldn't open this book. Choose Reload in the menu to try again.</i>"
+        adapter.setBlocks(listOf(ReaderBlock.Paragraph(chapterUrl = url, html = message)))
     }
 
     private fun displayCachedChapter(chapter: CachedChapter, fragmentOverride: String? = null) {
@@ -455,6 +590,8 @@ class ReaderController(
         if (showTocWhenLoaded && !tocGate.isPending) {
             showTocWhenLoaded = false
             openTocSheet()
+        } else if (showTocWhenLoaded) {
+            binding.progressBar.visibility = View.VISIBLE
         }
         updateChapterNavVisibility(chapter.url)
         updateBookProgressBar(chapter.url, saved)
@@ -503,6 +640,7 @@ class ReaderController(
         handler.removeCallbacks(tocFetchRunnable)
         handler.removeCallbacks(tocTimeoutRunnable)
         tocGate.reset()
+        if (showTocWhenLoaded && !isChapterNavLoading) binding.progressBar.visibility = View.GONE
         showTocWhenLoaded = false
     }
 
@@ -527,6 +665,7 @@ class ReaderController(
     private fun onLinkClicked(chapterUrl: String, linkUrl: String) {
         if (linkUrl.isBlank()) return
         if (linkUrl.startsWith("#")) {
+            userHasScrolled = true
             scrollToAnchor(chapterUrl, linkUrl.removePrefix("#"))
             return
         }
@@ -534,8 +673,10 @@ class ReaderController(
         val linkHost = parsed.host?.lowercase().orEmpty()
         val frag = parsed.fragment?.takeIf { it.isNotBlank() }
         when {
-            isReading && frag != null && normalizeCacheKey(linkUrl) == normalizeCacheKey(state.currentUrl) ->
+            isReading && frag != null && normalizeCacheKey(linkUrl) == normalizeCacheKey(state.currentUrl) -> {
+                userHasScrolled = true
                 scrollToAnchor(state.currentUrl, frag)
+            }
             UrlUtils.isOreillyHost(linkHost) -> navigator.openUrl(linkUrl)
             UrlUtils.isHttpUrl(linkUrl) -> navigator.openExternalUrl(linkUrl)
         }
@@ -547,8 +688,10 @@ class ReaderController(
         fallbackToChapterStart: Boolean = false
     ) {
         val pos = adapter.findAnchorPosition(chapterUrl, anchorId, restrictToChapter = fallbackToChapterStart)
+        jumpedTo = null
         if (pos >= 0) {
-            layoutManager.scrollToPositionWithOffset(pos, activity.dp(24f))
+            jumpedTo = adapter.contentVersion to pos
+            layoutManager.scrollToPositionWithOffset(pos, activity.dp(HEADING_OFFSET_DP))
             return
         }
         if (fallbackToChapterStart) {
@@ -590,6 +733,12 @@ class ReaderController(
             if (pendingProgress.record(state.currentUrl, chapterPct)) {
                 handler.postDelayed(saveProgressRunnable, PROGRESS_SAVE_DELAY_MS)
             }
+        }
+
+        // A chapter inside a large file can move several percent while the file's figure doesn't.
+        if (headingBlocks() != null) {
+            val subtitle = progressSubtitle(state.currentScrollPercent)
+            if (binding.toolbar.subtitle?.toString() != subtitle) binding.toolbar.subtitle = subtitle
         }
 
         // Direction-gated continuous inter-chapter scrolling (handles dy == 0 edge cases too).
@@ -1085,6 +1234,7 @@ class ReaderController(
                 skipNextRestoreScroll = false
                 setChapterNavLoading(false)
                 binding.progressBar.visibility = View.GONE
+                showBookLoadFailed()
                 Toast.makeText(activity, "Chapter content was empty. Tap again to retry.", Toast.LENGTH_SHORT).show()
             }
             return
@@ -1169,13 +1319,16 @@ class ReaderController(
             val wasPending = tocGate.pendingBookKey == bookKey
 
             bookTocBookKey = bookKey
-            bookProgressChapters = chapters.filter { it.depth == 0 }.ifEmpty { chapters }
+            bookProgressChapters = chapters
             // Prefer the official TOC (including subsections) over the sparse DOM-scraped list.
             chapterToc = chapters.map {
                 TocEntry(title = it.title, url = it.url, isSub = it.depth > 0, depth = it.depth)
             }
             updateBookProgressBar(state.currentUrl, state.currentScrollPercent)
             if (isReading) {
+                if (!isChapterNavLoading && placeholderUrl == null) {
+                    binding.toolbar.subtitle = progressSubtitle(state.currentScrollPercent)
+                }
                 updateChapterNavVisibility(state.currentUrl)
                 if (!wasPending) checkContinuousChapterBoundary(allowAppend = true, allowPrepend = false)
             }
@@ -1205,6 +1358,7 @@ class ReaderController(
         skipNextRestoreScroll = false
         setChapterNavLoading(false)
         binding.progressBar.visibility = View.GONE
+        showBookLoadFailed()
         Toast.makeText(activity, "Couldn't find starting chapter for this book.", Toast.LENGTH_SHORT).show()
     }
 
@@ -1237,6 +1391,7 @@ class ReaderController(
                 skipNextRestoreScroll = false
                 setChapterNavLoading(false)
                 binding.progressBar.visibility = View.GONE
+                showBookLoadFailed()
             }
             HiddenLoadPurpose.IDLE -> Unit
         }
@@ -1346,6 +1501,7 @@ class ReaderController(
                     skipNextRestoreScroll = false
                     setChapterNavLoading(false)
                     binding.progressBar.visibility = View.GONE
+                    showBookLoadFailed()
                     Toast.makeText(activity, "Timed out loading chapter. Tap again to retry.", Toast.LENGTH_SHORT).show()
                 }
                 HiddenLoadPurpose.IDLE -> Unit
@@ -1372,8 +1528,8 @@ class ReaderController(
         updateChapterNavVisibility(state.currentUrl)
     }
 
-    private fun deriveNavState(): ReaderNavState = ReaderUiStateDeriver.deriveNavState(
-        currentUrl = state.currentUrl,
+    private fun deriveNavState(url: String = state.currentUrl): ReaderNavState = ReaderUiStateDeriver.deriveNavState(
+        currentUrl = url,
         chapterToc = chapterToc,
         domPrevUrl = prevChapterUrl,
         domNextUrl = nextChapterUrl,
@@ -1387,27 +1543,39 @@ class ReaderController(
 
     fun updateChapterNavVisibility(url: String) {
         val nav = deriveNavState()
-        binding.chapterNavBar.visibility = if (nav.showNavBar) View.VISIBLE else View.GONE
-        binding.btnPrevChapter.isEnabled = nav.canPrev
-        binding.btnPrevChapter.alpha = if (nav.canPrev) 1f else 0.4f
-        binding.btnNextChapter.isEnabled = nav.canNext
-        binding.btnNextChapter.alpha = if (nav.canNext) 1f else 0.4f
+        // Within a multi-chapter file there may be a heading to jump to even with no other file.
+        val hasHeadings = !isChapterNavLoading &&
+            ReaderSessionController.findInFileChapterAnchors(state.currentUrl, chapterToc).isNotEmpty()
+        val canPrev = nav.canPrev || hasHeadings
+        val canNext = nav.canNext || hasHeadings
+        binding.btnPrevChapter.isEnabled = canPrev
+        binding.btnPrevChapter.alpha = if (canPrev) 1f else 0.4f
+        binding.btnNextChapter.isEnabled = canNext
+        binding.btnNextChapter.alpha = if (canNext) 1f else 0.4f
         updateBookProgressBar(url, state.currentScrollPercent)
     }
 
     private fun updateBookProgressBar(chapterUrl: String, chapterPercent: Int) {
-        val show = isReading && !chrome.isFullscreen
-        binding.bookProgressBar.visibility = if (show) View.VISIBLE else View.GONE
-        if (!show) return
-        val overallPct = ReaderSessionController.computeOverallBookProgress(
+        if (!isReading || chrome.isFullscreen) {
+            binding.bookProgressBar.visibility = View.GONE
+            return
+        }
+        // While the bars are hidden, the chrome controller is fading this one out with them.
+        if (!chrome.readerChromeVisible) return
+        if (isChapterNavLoading && bookProgressChapters.isNotEmpty()) return
+        // Hidden until the book's contents are known, rather than showing the chapter's figure.
+        val overallPct = bookPercent(chapterUrl, chapterPercent)
+        binding.bookProgressBar.visibility = if (overallPct != null) View.VISIBLE else View.GONE
+        if (overallPct != null) binding.bookProgressBar.setProgressCompat(overallPct, true)
+    }
+
+    private fun bookPercent(chapterUrl: String, chapterPercent: Int): Int? =
+        ReaderSessionController.computeOverallBookProgress(
             chapterUrl = chapterUrl,
             chapterPercent = chapterPercent,
             bookTocBookKey = bookTocBookKey,
-            bookChapters = bookProgressChapters,
-            fallbackToc = chapterToc
+            bookChapters = bookProgressChapters
         )
-        binding.bookProgressBar.setProgressCompat(overallPct, true)
-    }
 
     // endregion
 
@@ -1441,7 +1609,13 @@ class ReaderController(
         return prev to next
     }
 
-    private fun progressSubtitle(percent: Int): String = if (percent > 0) "$percent% read" else "Reader"
+    /** [percent] is through the file, which for a multi-chapter file is not the chapter. */
+    private fun progressSubtitle(percent: Int): String {
+        // Nothing, rather than the file's figure, until a multi-chapter file is laid out.
+        val headings = headingBlocks()
+        val shown = if (headings != null) sectionPercent(headings) ?: 0 else percent
+        return if (shown > 0) "Chapter $shown% read" else "Reader"
+    }
 
     private fun normalizeCacheKey(url: String): String = ReaderSessionController.normalizeCacheKey(url)
 
@@ -1450,6 +1624,7 @@ class ReaderController(
     // endregion
 
     companion object {
+        private const val HEADING_OFFSET_DP = 24f
         private const val CHAPTER_NAV_TIMEOUT_MS = 30_000L
         private const val DISPLAY_REQUEST_TIMEOUT_MS = 30_000L
         private const val BACKGROUND_REQUEST_TIMEOUT_MS = 15_000L

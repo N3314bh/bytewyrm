@@ -1,19 +1,5 @@
 package app.libraryproxyreader.reader
 
-enum class SearchFormat(val key: String, val label: String, val apiValue: String?) {
-    ALL("all", "All", null),
-    BOOK("book", "Books", "book"),
-    VIDEO("video", "Videos", "video"),
-    COURSE("course", "Courses", "on-demand-course"),
-    AUDIOBOOK("audiobook", "Audio", "audiobook"),
-    PLAYLIST("playlist", "Playlists", "playlist");
-
-    companion object {
-        fun fromKey(key: String?): SearchFormat =
-            entries.firstOrNull { it.key == key } ?: ALL
-    }
-}
-
 enum class SearchSort(val key: String, val label: String, val apiValue: String) {
     RELEVANCE("relevance", "Relevance", "relevance"),
     NEWEST("date_added", "Newest", "date_added"),
@@ -27,7 +13,6 @@ enum class SearchSort(val key: String, val label: String, val apiValue: String) 
 
 data class SearchRequest(
     val query: String,
-    val format: SearchFormat = SearchFormat.ALL,
     val sort: SearchSort = SearchSort.RELEVANCE,
     val page: Int = 0,
     val limit: Int = 20
@@ -47,14 +32,15 @@ data class SearchResultItem(
 
 object SearchHelper {
 
+    /** The only medium the app shows: sent to the search API and re-checked on every result. */
+    const val BOOK_FORMAT = "book"
+
     fun buildApiPath(request: SearchRequest, encode: (String) -> String): String {
         val params = mutableListOf<String>()
         params.add("query=${encode(request.query.trim())}")
         params.add("limit=${request.limit.coerceIn(1, 50)}")
         params.add("page=${request.page.coerceAtLeast(0)}")
-        request.format.apiValue?.let { fmt ->
-            params.add("formats=${encode(fmt)}")
-        }
+        params.add("formats=$BOOK_FORMAT")
         if (request.sort != SearchSort.RELEVANCE) {
             params.add("sort=${encode(request.sort.apiValue)}")
         }
@@ -113,19 +99,14 @@ object SearchHelper {
         query: String,
         loadedCount: Int,
         totalCount: Int,
-        format: SearchFormat,
         sort: SearchSort
     ): String {
-        val countText = if (totalCount > loadedCount) {
-            "$loadedCount of $totalCount"
-        } else {
-            "$loadedCount"
+        val countText = when {
+            totalCount > loadedCount -> "$loadedCount of $totalCount books"
+            loadedCount == 1 -> "1 book"
+            else -> "$loadedCount books"
         }
-        val qualifiers = buildList {
-            if (format != SearchFormat.ALL) add(format.label)
-            if (sort != SearchSort.RELEVANCE) add("Sorted: ${sort.label}")
-        }
-        val suffix = if (qualifiers.isNotEmpty()) " • ${qualifiers.joinToString(" • ")}" else ""
+        val suffix = if (sort != SearchSort.RELEVANCE) " • Sorted: ${sort.label}" else ""
         return "\"$query\" ($countText)$suffix"
     }
 }
