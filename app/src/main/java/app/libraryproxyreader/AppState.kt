@@ -8,6 +8,9 @@ enum class UiMode {
     /** Native search results. */
     SEARCH,
 
+    /** Native book page with details and Start / Resume. */
+    DETAILS,
+
     /** Native chapter reader backed by the hidden engine WebView. */
     READER,
 

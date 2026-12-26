@@ -54,7 +54,6 @@ data class SearchResultsPayload(
     val total: Int,
     val hasMore: Boolean,
     val append: Boolean,
-    val format: SearchFormat,
     val sort: SearchSort,
     val items: List<SearchResultItem>
 )
@@ -134,7 +133,6 @@ object EnginePayloads {
 
     fun parseSearchResults(
         rawJson: String,
-        defaultFormat: SearchFormat,
         defaultSort: SearchSort
     ): SearchResultsPayload {
         val obj = JSONObject(rawJson)
@@ -152,7 +150,6 @@ object EnginePayloads {
             total = obj.optInt("total", 0),
             hasMore = obj.optBoolean("hasMore", false),
             append = obj.optBoolean("append", false),
-            format = SearchFormat.fromKey(obj.optString("format", defaultFormat.key)),
             sort = SearchSort.fromKey(obj.optString("sort", defaultSort.key)),
             items = items
         )
@@ -161,6 +158,11 @@ object EnginePayloads {
     private fun parseSearchItem(item: JSONObject): SearchResultItem? {
         val url = item.optString("url")
         if (url.isBlank()) return null
+        if (!item.optString("format", SearchHelper.BOOK_FORMAT).equals(SearchHelper.BOOK_FORMAT, ignoreCase = true) ||
+            !ReaderSessionController.isBookEntryUrl(url)
+        ) {
+            return null
+        }
         val title = item.optString("title")
         val authors = item.optString("authors")
         val publisher = item.optString("publisher")

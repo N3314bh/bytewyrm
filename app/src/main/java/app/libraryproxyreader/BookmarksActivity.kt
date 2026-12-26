@@ -8,6 +8,7 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.recyclerview.widget.LinearLayoutManager
 import app.libraryproxyreader.data.ReaderDatabase
 import app.libraryproxyreader.databinding.ActivityListBinding
+import app.libraryproxyreader.reader.ReaderSessionController
 import app.libraryproxyreader.ui.EntryRow
 import app.libraryproxyreader.ui.SimpleEntryAdapter
 
@@ -47,7 +48,7 @@ class BookmarksActivity : AppCompatActivity() {
     }
 
     private fun loadBookmarks() {
-        val rows = db.getBookmarks().map { bm ->
+        val rows = db.getBookmarks().filter { ReaderSessionController.isBookEntryUrl(it.url) }.map { bm ->
             val relTime = DateUtils.getRelativeTimeSpanString(bm.createdAt)
             val pct = if (bm.scrollPercent > 0) "${bm.scrollPercent}% read • " else ""
             EntryRow(

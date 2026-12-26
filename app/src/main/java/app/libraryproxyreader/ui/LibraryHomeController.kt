@@ -81,24 +81,35 @@ class LibraryHomeController(
             .filter { seenBooks.add(ReaderSessionController.extractBookKey(it.url)) }
             .take(MAX_CONTINUE_READING)
             .map { HomeCard(it.url, it.title, it.scrollPercent, it.lastVisitedAt) }
-        renderSection(history, binding.continueReadingList, binding.emptyContinueReading) { card, title ->
-            activity.confirmRemoveFromHistory(title) {
-                db.deleteHistoryForBook(card.url)
-                refresh()
-            }
-        }
+        renderSection(
+            history,
+            binding.continueReadingList,
+            binding.emptyContinueReading,
+            onDelete = { card, title ->
+                activity.confirmRemoveFromHistory(title) {
+                    db.deleteHistoryForBook(card.url)
+                    refresh()
+                }
+            },
+            onOpen = { navigator.openBook(it.url) }
+        )
 
         val bookmarks = db.getBookmarks()
+            .filter { ReaderSessionController.isBookEntryUrl(it.url) }
             .take(MAX_BOOKMARKS)
             .map { HomeCard(it.url, it.title, it.scrollPercent, it.createdAt) }
-        renderSection(bookmarks, binding.homeBookmarksList, binding.emptyHomeBookmarks)
+        // A bookmark is a saved place, so it opens there rather than on the book page.
+        renderSection(bookmarks, binding.homeBookmarksList, binding.emptyHomeBookmarks) {
+            navigator.openUrl(it.url)
+        }
     }
 
     private fun renderSection(
         cards: List<HomeCard>,
         container: LinearLayout,
         emptyView: TextView,
-        onDelete: ((HomeCard, String) -> Unit)? = null
+        onDelete: ((HomeCard, String) -> Unit)? = null,
+        onOpen: (HomeCard) -> Unit
     ) {
         backfillTruncatedTitles(cards)
         container.removeAllViews()
@@ -118,7 +129,7 @@ class LibraryHomeController(
             card.progressCard.progress = pct
             card.txtProgressPercent.text = "$pct%"
             BookCoverLoader.load(card.imgBookCover, entry.url)
-            card.root.setOnClickListener { navigator.openUrl(entry.url) }
+            card.root.setOnClickListener { onOpen(entry) }
             container.addView(card.root)
         }
     }

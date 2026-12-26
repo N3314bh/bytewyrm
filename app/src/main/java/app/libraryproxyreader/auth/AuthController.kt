@@ -36,10 +36,15 @@ class AuthController(
     private val state: AppState,
     private val engine: HiddenEngine,
     private val navigator: AppNavigator,
+    /** The book page's overview URL, for reopening it after a sign-in. */
+    private val bookPageUrl: () -> String,
     private val onStartingLogin: () -> Unit = {},
     private val onConsumePendingSearch: (run: Boolean) -> Boolean = { false }
 ) {
     var isAuthenticated = false
+
+    /** The user pressed Cancel on sign-in: don't re-prompt on a timer until they return or retry. */
+    var promptDeclined = false
 
     /** Chapter to reopen once sign-in completes (e.g. the session expired mid-book). */
     var pendingResumeUrl: String? = null
@@ -83,8 +88,24 @@ class AuthController(
         handler.removeCallbacksAndMessages(null)
         failureHandler.removeCallbacksAndMessages(null)
         stallFailure = null
+        hideLoginProgress()
         authPromptDialog?.dismiss()
         authPromptDialog = null
+    }
+
+    /** Shows the sign-in spinner; it replaces the per-page bar until sign-in ends. */
+    fun showLoginProgress() {
+        binding.progressBar.visibility = View.GONE
+        binding.loginSpinner.visibility = View.VISIBLE
+    }
+
+    private fun hideLoginProgress() {
+        binding.loginSpinner.visibility = View.GONE
+    }
+
+    /** Drops the spinner if the user left the sign-in screen without finishing. */
+    fun onUiModeChanged() {
+        if (!isLoginInProgress) hideLoginProgress()
     }
 
     /** Returns true if signed in; otherwise shows the sign-in prompt. */
@@ -100,6 +121,12 @@ class AuthController(
             pendingResumeUrl = resumeUrl
         }
         isAuthenticated = false
+    }
+
+    /** Remembers what the user just asked for, replacing anything asked for before. */
+    fun openAfterSignIn(url: String, read: Boolean) {
+        pendingResumeUrl = url.takeIf { read }
+        pendingDeepLinkUrl = url.takeUnless { read }
     }
 
     /** True for the configured library portal URL or another page on the portal's host. */
@@ -147,7 +174,7 @@ class AuthController(
                 .setNeutralButton(R.string.action_settings) { _, _ -> navigator.openSettings() }
         }
         authPromptDialog = builder.create().also {
-            it.setOnDismissListener { authPromptDialog = null }
+            it.setOnDismissListener { _ -> if (authPromptDialog === it) authPromptDialog = null }
             it.show()
         }
     }
@@ -212,6 +239,7 @@ class AuthController(
             showFirstRunPortalDialog()
             return
         }
+        promptDeclined = false
         val portalUrl = UrlUtils.normalizeUrl(portal)
         val portalHost = UrlUtils.hostOf(portalUrl)
         if (portalHost.isNotBlank() && prefs.lastPortalHost.isNotBlank() && portalHost != prefs.lastPortalHost) {
@@ -246,11 +274,16 @@ class AuthController(
         if (autoSubmit && !manualOnly && creds.hasCredentials()) {
             startSilentLogin()
         } else {
+            if (state.uiMode == UiMode.DETAILS && pendingResumeUrl.isNullOrBlank() &&
+                pendingDeepLinkUrl.isNullOrBlank()
+            ) {
+                pendingDeepLinkUrl = bookPageUrl()
+            }
             navigator.setUiMode(UiMode.AUTH)
             binding.toolbar.title = "Library Login"
             binding.toolbar.subtitle = null
         }
-        binding.progressBar.visibility = View.VISIBLE
+        showLoginProgress()
         engine.loadUrl(portalUrl)
     }
 
@@ -286,6 +319,7 @@ class AuthController(
 
     private fun finishSilentLogin() {
         isSilentLogin = false
+        hideLoginProgress()
         failureHandler.removeCallbacksAndMessages(null)
         stallFailure = null
         binding.swipeRefresh.visibility = View.GONE
@@ -314,12 +348,18 @@ class AuthController(
             .setNeutralButton("Manual login") { _, _ -> beginLibraryLogin(autoSubmit = false, manualOnly = true) }
             .setNegativeButton(android.R.string.cancel) { _, _ ->
                 cancelSilentLogin()
-                binding.toolbar.subtitle = SIGN_IN_REQUIRED
+                declinePrompt()
             }
             .create().also { dialog ->
                 dialog.setOnDismissListener { if (authPromptDialog === dialog) authPromptDialog = null }
                 dialog.show()
             }
+    }
+
+    private fun declinePrompt() {
+        promptDeclined = true
+        binding.toolbar.subtitle = SIGN_IN_REQUIRED
+        binding.sessionBanner.visibility = View.VISIBLE
     }
 
     /** Reports [message] unless another navigation or a successful check happens first. */
@@ -347,6 +387,7 @@ class AuthController(
         if (!isLoginInProgress) return
         cancelStallFailure()
         binding.progressBar.visibility = View.GONE
+        hideLoginProgress()
         if (!isSilentLogin) {
             // Re-login resubmits credentials, which a suspended proxy must not receive.
             if (message != R.string.login_failed_suspended) {
@@ -363,7 +404,7 @@ class AuthController(
             .setMessage(message)
             .setCancelable(false)
             .setPositiveButton("Manual login") { _, _ -> beginLibraryLogin(autoSubmit = false, manualOnly = true) }
-            .setNegativeButton(android.R.string.cancel, null)
+            .setNegativeButton(android.R.string.cancel) { _, _ -> declinePrompt() }
         if (canRetry) {
             builder.setNeutralButton(R.string.try_again) { _, _ -> beginLibraryLogin(autoSubmit = true) }
         }
@@ -376,6 +417,17 @@ class AuthController(
 
     /** A silent sign-in can't recover from a network error on its own. */
     fun onSilentLoadError() = reportLoginFailure(R.string.login_failed_network)
+
+    /**
+     * A visible sign-in page failed to load. O'Reilly pages are kept invisible, so the banner
+     * is what lets the user retry.
+     */
+    fun onManualLoadError() {
+        cancelCapabilityCheck()
+        cancelStallFailure()
+        hideLoginProgress()
+        binding.sessionBanner.visibility = View.VISIBLE
+    }
 
     /** Called when returning from Settings/Bookmarks/History: retry auto-login or re-prompt. */
     fun onReturnedToMainScreen() {
@@ -464,10 +516,17 @@ class AuthController(
         }
     }
 
-    /** Shows or hides the engine during a manual login; a silent one never shows it. */
+    /** A library page has started drawing; don't wait for all of it before uncovering the form. */
+    fun onLibraryPageCommitted() = setEngineVisible(true)
+
+    /**
+     * Shows or hides the engine during a manual login; a silent one never shows it. A page on
+     * screen is waiting for the user, so the sign-in spinner comes off it until the next load.
+     */
     private fun setEngineVisible(visible: Boolean) {
         if (isSilentLogin) return
         binding.swipeRefresh.visibility = if (visible) View.VISIBLE else View.INVISIBLE
+        if (visible) hideLoginProgress()
     }
 
     private fun resetAutoLoginThrottle() {
@@ -504,6 +563,12 @@ class AuthController(
         } else {
             binding.sessionBanner.visibility = View.VISIBLE
         }
+    }
+
+    /** The background check found the session gone: always prompt, never just the banner. */
+    fun onSessionLost() {
+        lastSessionExpiredRepromptMs = 0L
+        onSessionMaybeExpired()
     }
 
     fun onAutoLoginStatus(status: String) {
@@ -632,6 +697,7 @@ class AuthController(
         cancelStallFailure()
         val wasSilent = isSilentLogin
         if (wasSilent) finishSilentLogin()
+        hideLoginProgress()
         isAuthenticated = true
         prefs.isSessionVerified = true
         pendingOneShotAutoLogin = false
@@ -641,14 +707,17 @@ class AuthController(
         binding.swipeRefresh.visibility = View.GONE
         binding.progressBar.visibility = View.GONE
 
-        val target = pendingDeepLinkUrl ?: pendingResumeUrl
+        val deepLink = pendingDeepLinkUrl
+        val target = deepLink ?: pendingResumeUrl
         pendingDeepLinkUrl = null
         pendingResumeUrl = null
 
         when {
             !target.isNullOrBlank() -> {
                 onConsumePendingSearch(false)
-                navigator.openUrl(DeepLinks.rehomeAfterLogin(target, landedUrl, prefs.lastOreillyOrigin))
+                val url = DeepLinks.rehomeAfterLogin(target, landedUrl, prefs.lastOreillyOrigin)
+                // A resume target was being read, so don't stop at the book page.
+                if (deepLink != null) navigator.openUrl(url) else navigator.readUrl(url)
             }
             onConsumePendingSearch(true) -> Unit
             wasSilent -> {

@@ -138,10 +138,11 @@ class EngineEventRouter(
         }
 
         override fun onProgressChanged(view: WebView?, newProgress: Int) {
-            val showProgress = auth.isLoginInProgress || engine.activePurpose == HiddenLoadPurpose.DISPLAY
+            // Sign-in has its own spinner; per-page progress would restart on every redirect.
+            val showProgress = !auth.isLoginInProgress && engine.activePurpose == HiddenLoadPurpose.DISPLAY
             if (showProgress) {
-                binding.progressBar.progress = newProgress
-                binding.progressBar.visibility = if (newProgress in 1..99) View.VISIBLE else View.GONE
+                val loading = newProgress in 1..99 || reader.isChapterNavLoading
+                binding.progressBar.visibility = if (loading) View.VISIBLE else View.GONE
             }
             if (newProgress >= 100) {
                 binding.swipeRefresh.isRefreshing = false
@@ -194,6 +195,7 @@ class EngineEventRouter(
             onUi {
                 binding.progressBar.visibility = View.GONE
                 binding.swipeRefresh.isRefreshing = false
+                if (auth.isLoginInProgress && !auth.isSilentLogin) auth.onManualLoadError()
                 if (auth.isSilentLogin) {
                     auth.onSilentLoadError()
                     return@onUi
@@ -216,6 +218,7 @@ class EngineEventRouter(
                 // Any navigation or reload during sign-in supersedes a running capability check.
                 auth.cancelCapabilityCheck()
                 auth.cancelStallFailure()
+                auth.showLoginProgress()
             }
             if (!isEngineHidden) {
                 // Never allow O'Reilly's web interface to flash on screen.
@@ -230,7 +233,10 @@ class EngineEventRouter(
             super.onPageCommitVisible(view, url)
             if (url.isNullOrBlank()) return
             val page = EnginePage.classify(url)
-            if (!page.isOreilly) return
+            if (!page.isOreilly) {
+                if (auth.isLoginInProgress) auth.onLibraryPageCommitted()
+                return
+            }
             if (!isEngineHidden) {
                 binding.swipeRefresh.visibility = View.INVISIBLE
             }
@@ -328,7 +334,7 @@ class EngineEventRouter(
             }
             !page.isOreilly || page.isLoginUrl -> {
                 // The search was redirected to a library login — require sign-in.
-                search.pendingRequest = null
+                search.onSignInRequired()
                 auth.isAuthenticated = false
                 binding.progressBar.visibility = View.GONE
                 auth.showAuthRequiredPrompt()
@@ -344,7 +350,7 @@ class EngineEventRouter(
         if (resume.isNullOrBlank() || !page.isUsableOreilly) return false
         auth.pendingResumeUrl = null
         if (page.url == resume) return false
-        navigator.openUrl(resume)
+        navigator.readUrl(resume)
         return true
     }
 

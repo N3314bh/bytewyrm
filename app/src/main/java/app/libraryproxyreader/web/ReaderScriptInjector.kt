@@ -179,54 +179,6 @@ object ReaderScriptInjector {
         })();
     """.trimIndent()
 
-    fun buildPrevChapterScript(): String = """
-        (function() {
-            var selectors = [
-                '[class*="_prevContainer_"] a',
-                'a[rel="prev"]',
-                'a[aria-label*="Previous" i]',
-                'button[aria-label*="Previous" i]',
-                '[data-testid*="prev" i]',
-                '.t-prev-chapter',
-                '.prev-chapter a'
-            ];
-            for (var i = 0; i < selectors.length; i++) {
-                var el = document.querySelector(selectors[i]);
-                if (el && el.offsetParent !== null) {
-                    el.click();
-                    return;
-                }
-            }
-            if (window.ReaderBridge && window.ReaderBridge.reportFeedback) {
-                window.ReaderBridge.reportFeedback('No previous chapter link on this page');
-            }
-        })();
-    """.trimIndent()
-
-    fun buildNextChapterScript(): String = """
-        (function() {
-            var selectors = [
-                '[class*="_nextContainer_"] a',
-                'a[rel="next"]',
-                'a[aria-label*="Next" i]',
-                'button[aria-label*="Next" i]',
-                '[data-testid*="next" i]',
-                '.t-next-chapter',
-                '.next-chapter a'
-            ];
-            for (var i = 0; i < selectors.length; i++) {
-                var el = document.querySelector(selectors[i]);
-                if (el && el.offsetParent !== null) {
-                    el.click();
-                    return;
-                }
-            }
-            if (window.ReaderBridge && window.ReaderBridge.reportFeedback) {
-                window.ReaderBridge.reportFeedback('No next chapter link on this page');
-            }
-        })();
-    """.trimIndent()
-
     fun buildSessionCheckScript(): String = """
         (function() {
             try {
@@ -264,10 +216,10 @@ object ReaderScriptInjector {
     fun buildSessionCapabilityCheckScript(): String = """
         (function() {
             var finished = false;
-            function done(ok, origin) {
+            function done(ok, origin, status) {
                 if (finished) return;
                 finished = true;
-                $CAPABILITY_RESULT_VAR = JSON.stringify({ ok: ok, origin: origin || '' });
+                $CAPABILITY_RESULT_VAR = JSON.stringify({ ok: ok, origin: origin || '', status: status || 0 });
             }
             if (document.querySelector('#sbo-rt-content, .sbo-rt-content')) {
                 done(true, window.location.origin);
@@ -275,7 +227,10 @@ object ReaderScriptInjector {
             }
             fetch('/api/v2/search/?query=a&limit=1', { credentials: 'include' })
                 .then(function(r) {
-                    if (!r.ok) return null;
+                    if (!r.ok) {
+                        done(false, '', r.status);
+                        return null;
+                    }
                     var ct = (r.headers.get('content-type') || '').toLowerCase();
                     if (ct.indexOf('json') === -1) return null;
                     return r.json();
@@ -1408,7 +1363,7 @@ object ReaderScriptInjector {
 
     /**
      * Fetches structured JSON search results via O'Reilly's /api/v2/search/ inside the
-     * authenticated EZproxy WebView session, supporting format filters, sorting, and pagination.
+     * authenticated EZproxy WebView session, restricted to books, with sorting and pagination.
      */
     fun buildFetchSearchScript(query: String): String =
         buildFetchSearchScript(SearchRequest(query = query))
@@ -1419,7 +1374,6 @@ object ReaderScriptInjector {
             URLEncoder.encode(value, Charsets.UTF_8.name())
         }
         val qPath = JSONObject.quote(apiPath)
-        val qFormat = JSONObject.quote(request.format.key)
         val qSort = JSONObject.quote(request.sort.key)
         val page = request.page.coerceAtLeast(0)
         val limit = request.limit.coerceIn(1, 50)
@@ -1429,7 +1383,6 @@ object ReaderScriptInjector {
                 var url = $qPath;
                 var reqPage = $page;
                 var reqLimit = $limit;
-                var reqFormat = $qFormat;
                 var reqSort = $qSort;
                 fetch(url, { credentials: 'include' })
                     .then(function(r) {
@@ -1464,7 +1417,6 @@ object ReaderScriptInjector {
                             window.ReaderBridge.reportSearchResults(JSON.stringify({
                                 ok: true,
                                 query: query,
-                                format: reqFormat,
                                 sort: reqSort,
                                 page: reqPage,
                                 total: total,
@@ -1479,7 +1431,6 @@ object ReaderScriptInjector {
                             window.ReaderBridge.reportSearchResults(JSON.stringify({
                                 ok: false,
                                 query: query,
-                                format: reqFormat,
                                 sort: reqSort,
                                 page: reqPage,
                                 total: 0,

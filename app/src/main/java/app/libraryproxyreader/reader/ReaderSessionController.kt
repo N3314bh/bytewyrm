@@ -177,9 +177,7 @@ class ReaderSessionController {
         fun isBookEntryUrl(url: String): Boolean {
             val lower = url.lowercase()
             if (lower.contains("temporary-access") || lower.contains("/login")) return false
-            return lower.contains("/library/view/") ||
-                lower.contains("/videos/") ||
-                lower.contains("/course/")
+            return lower.contains("/library/view/")
         }
 
         fun extractBookIsbn(url: String): String {
@@ -462,6 +460,88 @@ class ReaderSessionController {
         }
 
         /**
+         * The heading anchors to step through when the file at [url] holds several chapters
+         * (some books are a single file), or an empty list for the usual one chapter per file.
+         * A file counts as several when the TOC lists two or more of its entries at its top
+         * level; their direct children are included, for chapters grouped under parts. When the
+         * file is the whole book, a lone title entry is looked past. An empty anchor stands for
+         * the start of the file.
+         */
+        fun findInFileChapterAnchors(url: String, toc: List<TocEntry>): List<String> {
+            val key = canonicalChapterKey(url)
+            val inFile = toc.filter { canonicalChapterKey(it.url) == key }
+            val depths = inFile.map { it.depth }.distinct().sorted()
+            val wholeBook = inFile.size == toc.size
+            val top = (if (wholeBook) depths else depths.take(1))
+                .firstOrNull { depth -> inFile.count { it.depth == depth } >= 2 }
+                ?: return emptyList()
+            return inFile.filter { it.depth <= top + 1 }
+                .map { it.url.substringAfter('#', "") }
+                .distinct()
+        }
+
+        /** The nearest of [positions] after [current] (before it when [delta] is negative). */
+        fun findAdjacentPosition(positions: List<Int>, current: Int, delta: Int): Int? =
+            if (delta > 0) {
+                positions.filter { it > current }.minOrNull()
+            } else {
+                positions.filter { it in 0 until current }.maxOrNull()
+            }
+
+        /**
+         * The block each of [anchors] lands on, or -1, found in one pass. [blockAnchors] holds
+         * each block's ids, or null for a block of another file. An empty anchor means the file's
+         * first block; an exact id wins over one differing only by case.
+         */
+        fun findBlockPositions(blockAnchors: List<Set<String>?>, anchors: List<String>): List<Int> {
+            val exact = HashMap<String, Int>()
+            val ignoringCase = HashMap<String, Int>()
+            var start = -1
+            blockAnchors.forEachIndexed { index, ids ->
+                if (ids == null) return@forEachIndexed
+                if (start < 0) start = index
+                ids.forEach {
+                    exact.putIfAbsent(it, index)
+                    ignoringCase.putIfAbsent(it.lowercase(), index)
+                }
+            }
+            return anchors.map {
+                if (it.isBlank()) start else exact[it] ?: ignoringCase[it.lowercase()] ?: -1
+            }
+        }
+
+        /**
+         * The TOC entry being read at block [current], given each entry's block in [positions]
+         * (-1 when it isn't on screen's file): the one whose heading is last at or above it. Of
+         * entries sharing a block, the later, more specific one wins. -1 if none.
+         */
+        fun findReadingTocIndex(positions: List<Int>, current: Int): Int {
+            var best = -1
+            positions.forEachIndexed { index, position ->
+                if (position in 0..current && (best < 0 || position >= positions[best])) best = index
+            }
+            return best
+        }
+
+        /**
+         * How far [lastVisible] is (0..100) through the section that runs from the heading at or
+         * above block [current] to the next heading, or to [lastBlock] after the last one. Before
+         * the first heading it runs from [firstBlock], where the file starts.
+         */
+        fun computeSectionProgress(
+            headings: List<Int>,
+            current: Int,
+            lastVisible: Int,
+            firstBlock: Int,
+            lastBlock: Int
+        ): Int {
+            val start = headings.filter { it in firstBlock..current }.maxOrNull() ?: firstBlock
+            val end = headings.filter { it > current }.minOrNull()?.minus(1) ?: lastBlock
+            if (end <= start) return 100
+            return ((lastVisible.coerceIn(start, end) - start) * 100.0 / (end - start)).toInt()
+        }
+
+        /**
          * Shared resolver for previous/next chapter URLs:
          * 1. When [hasOfficialToc] is true and [currentUrl] is in [toc], prefer the TOC neighbour
          *    so stale DOM links cannot skip chapters.
@@ -538,18 +618,19 @@ class ReaderSessionController {
         }
 
         /**
-         * Computes whole-book reading progress (0..100).
-         * Uses duration-weighted TOC chapters when available for the active book,
-         * falling back to equal-weighted TOC chapters, and only using single-chapter %
-         * when no TOC exists for the active book.
+         * Computes whole-book reading progress (0..100), or null without the book's official
+         * TOC. A file that TOC doesn't list is taken as front matter (0).
+         *
+         * [bookChapters] may hold every TOC entry: entries are counted once per file, since
+         * each repeats its file's duration, and files nested under a part count too. Files
+         * are weighted by duration, or equally when there are none.
          */
         fun computeOverallBookProgress(
             chapterUrl: String,
             chapterPercent: Int,
             bookTocBookKey: String,
-            bookChapters: List<BookChapterMeta>,
-            fallbackToc: List<TocEntry>
-        ): Int {
+            bookChapters: List<BookChapterMeta>
+        ): Int? {
             val clampedChapterPct = chapterPercent.coerceIn(0, 100)
             val activeKey = normalizeCacheKey(chapterUrl)
             val activeCanonical = canonicalChapterKey(activeKey)
@@ -558,19 +639,20 @@ class ReaderSessionController {
             val tocBookId = bookIdentity(bookTocBookKey)
 
             return if (bookChapters.isNotEmpty() && activeBookId == tocBookId) {
-                val idx = bookChapters.indexOfFirst {
+                val files = bookChapters.distinctBy { canonicalChapterKey(it.url) }
+                val idx = files.indexOfFirst {
                     canonicalChapterKey(it.url) == activeCanonical || it.file.equals(activeFile, ignoreCase = true)
                 }
                 if (idx >= 0) {
                     val chapterFrac = clampedChapterPct / 100.0
-                    val totalDuration = bookChapters.sumOf { it.duration.toLong() }
+                    val totalDuration = files.sumOf { it.duration.toLong() }
                     if (totalDuration > 0L) {
-                        val before = bookChapters.take(idx).sumOf { it.duration.toLong() }.toDouble()
-                        val current = bookChapters[idx].duration.toDouble()
+                        val before = files.take(idx).sumOf { it.duration.toLong() }.toDouble()
+                        val current = files[idx].duration.toDouble()
                         (((before + current * chapterFrac) / totalDuration.toDouble()) * 100.0)
                             .toInt().coerceIn(0, 100)
                     } else {
-                        (((idx + chapterFrac) / bookChapters.size.toDouble()) * 100.0)
+                        (((idx + chapterFrac) / files.size.toDouble()) * 100.0)
                             .toInt().coerceIn(0, 100)
                     }
                 } else {
@@ -578,15 +660,7 @@ class ReaderSessionController {
                     0
                 }
             } else {
-                val topLevel = fallbackToc.filterNot { it.isSub }.map { canonicalChapterKey(it.url) }.distinct()
-                val total = topLevel.size
-                val idx = topLevel.indexOf(activeCanonical)
-                if (total > 0 && idx >= 0) {
-                    (((idx + clampedChapterPct / 100.0) / total.toDouble()) * 100.0)
-                        .toInt().coerceIn(0, 100)
-                } else {
-                    clampedChapterPct
-                }
+                null
             }
         }
     }

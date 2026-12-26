@@ -102,21 +102,21 @@ class ReaderSessionControllerTest {
         assertEquals(
             12,
             ReaderSessionController.computeOverallBookProgress(
-                "${ddiaBase}ch01.html", 50, bookKey, toc, emptyList()
+                "${ddiaBase}ch01.html", 50, bookKey, toc
             )
         )
         // 50% of chapter 2 = (100 + 150) / 400 = 62.5% -> 62
         assertEquals(
             62,
             ReaderSessionController.computeOverallBookProgress(
-                "${ddiaBase}ch02.html", 50, bookKey, toc, emptyList()
+                "${ddiaBase}ch02.html", 50, bookKey, toc
             )
         )
         // Front matter before TOC starts at 0%
         assertEquals(
             0,
             ReaderSessionController.computeOverallBookProgress(
-                "${ddiaBase}cover.html", 80, bookKey, toc, emptyList()
+                "${ddiaBase}cover.html", 80, bookKey, toc
             )
         )
     }
@@ -134,8 +134,146 @@ class ReaderSessionControllerTest {
         assertEquals(
             50,
             ReaderSessionController.computeOverallBookProgress(
-                "${ddiaBase}ch03.html", 0, bookKey, toc, emptyList()
+                "${ddiaBase}ch03.html", 0, bookKey, toc
             )
+        )
+    }
+
+    @Test
+    fun `computeOverallBookProgress counts each file once including files nested under a part`() {
+        fun entry(file: String, depth: Int, duration: Int) =
+            BookChapterMeta("$ddiaBase$file", file, file, duration = duration, depth = depth)
+        val toc = listOf(
+            entry("part01.html", 0, 100),
+            entry("ch01.html", 1, 200),
+            entry("ch01.html#s1", 2, 200),
+            entry("ch01.html#s2", 2, 200),
+            entry("ch02.html", 1, 100)
+        )
+        val bookKey = "/library/view/designing-data-intensive-applications/9781098119058/"
+
+        // (100 + 200 * 0.5) / 400 = 50%
+        assertEquals(
+            50,
+            ReaderSessionController.computeOverallBookProgress(
+                "${ddiaBase}ch01.html", 50, bookKey, toc
+            )
+        )
+        // (300 + 100 * 0.5) / 400 = 87.5% -> 87
+        assertEquals(
+            87,
+            ReaderSessionController.computeOverallBookProgress(
+                "${ddiaBase}ch02.html", 50, bookKey, toc
+            )
+        )
+    }
+
+    @Test
+    fun `computeOverallBookProgress is unknown without a table of contents`() {
+        assertNull(
+            ReaderSessionController.computeOverallBookProgress(
+                "${ddiaBase}ch01.html", 50, "", emptyList()
+            )
+        )
+    }
+
+    @Test
+    fun `findInFileChapterAnchors lists headings when one file holds the whole book`() {
+        val file = "${ddiaBase}all.html"
+        val toc = listOf(
+            TocEntry("Introduction", "$file#intro", isSub = false),
+            TocEntry("Part 1", "$file#part1", isSub = false),
+            TocEntry("Chapter 1", "$file#ch1", isSub = true, depth = 1),
+            TocEntry("1.1", "$file#s11", isSub = true, depth = 2),
+            TocEntry("Chapter 2", "$file#ch2", isSub = true, depth = 1)
+        )
+        assertEquals(
+            listOf("intro", "part1", "ch1", "ch2"),
+            ReaderSessionController.findInFileChapterAnchors(file, toc)
+        )
+    }
+
+    @Test
+    fun `findInFileChapterAnchors is empty for one chapter per file`() {
+        val toc = listOf(
+            TocEntry("Ch 1", "${ddiaBase}ch01.html#ch1", isSub = false),
+            TocEntry("1.1", "${ddiaBase}ch01.html#s1", isSub = true),
+            TocEntry("1.2", "${ddiaBase}ch01.html#s2", isSub = true),
+            TocEntry("Ch 2", "${ddiaBase}ch02.html#ch2", isSub = false)
+        )
+        assertEquals(
+            emptyList<String>(),
+            ReaderSessionController.findInFileChapterAnchors("${ddiaBase}ch01.html", toc)
+        )
+    }
+
+    @Test
+    fun `findInFileChapterAnchors looks past a lone title entry and keeps the file start`() {
+        val file = "${ddiaBase}all.html"
+        val toc = listOf(
+            TocEntry("The Book", file, isSub = false),
+            TocEntry("Chapter 1", "$file#ch1", isSub = true, depth = 1),
+            TocEntry("Chapter 2", "$file#ch2", isSub = true, depth = 1)
+        )
+        assertEquals(
+            listOf("", "ch1", "ch2"),
+            ReaderSessionController.findInFileChapterAnchors(file, toc)
+        )
+    }
+
+    @Test
+    fun `findAdjacentPosition picks the nearest heading in each direction`() {
+        val positions = listOf(0, 40, -1, 90)
+        assertEquals(40, ReaderSessionController.findAdjacentPosition(positions, 0, +1))
+        assertEquals(90, ReaderSessionController.findAdjacentPosition(positions, 40, +1))
+        assertNull(ReaderSessionController.findAdjacentPosition(positions, 90, +1))
+        // Mid-chapter, Previous goes to the start of this chapter.
+        assertEquals(40, ReaderSessionController.findAdjacentPosition(positions, 55, -1))
+        assertEquals(0, ReaderSessionController.findAdjacentPosition(positions, 40, -1))
+        assertNull(ReaderSessionController.findAdjacentPosition(positions, 0, -1))
+    }
+
+    @Test
+    fun `computeSectionProgress measures between the surrounding headings`() {
+        val headings = listOf(0, 40, -1, 90)
+        fun progress(current: Int, lastVisible: Int) =
+            ReaderSessionController.computeSectionProgress(
+                headings, current, lastVisible, firstBlock = 0, lastBlock = 100
+            )
+
+        assertEquals(0, progress(current = 40, lastVisible = 40))
+        assertEquals(51, progress(current = 50, lastVisible = 65))
+        assertEquals(100, progress(current = 80, lastVisible = 95))
+        // After the last heading the section runs to the end of the file.
+        assertEquals(50, progress(current = 90, lastVisible = 95))
+        // Before the first heading it starts where the file does, not at an earlier file.
+        // (110 - 100) / (119 - 100) = 52%
+        assertEquals(
+            52,
+            ReaderSessionController.computeSectionProgress(
+                listOf(120), current = 100, lastVisible = 110, firstBlock = 100, lastBlock = 200
+            )
+        )
+    }
+
+    @Test
+    fun `findReadingTocIndex follows the reading position through one file`() {
+        // Book title, part, its first chapter on the same block, second chapter, another file.
+        val positions = listOf(0, 40, 40, 90, -1)
+        assertEquals(0, ReaderSessionController.findReadingTocIndex(positions, 10))
+        assertEquals(2, ReaderSessionController.findReadingTocIndex(positions, 40))
+        assertEquals(2, ReaderSessionController.findReadingTocIndex(positions, 89))
+        assertEquals(3, ReaderSessionController.findReadingTocIndex(positions, 500))
+        assertEquals(-1, ReaderSessionController.findReadingTocIndex(listOf(20, -1), 5))
+    }
+
+    @Test
+    fun `findBlockPositions resolves anchors within one file`() {
+        // Block 0 belongs to another file.
+        val blocks = listOf(null, emptySet(), setOf("Intro"), setOf("ch1", "intro"), setOf("ch2"))
+        assertEquals(
+            listOf(1, 3, 2, 4, -1),
+            ReaderSessionController.findBlockPositions(blocks, listOf("", "intro", "INTRO", "ch2", "none"))
         )
     }
 

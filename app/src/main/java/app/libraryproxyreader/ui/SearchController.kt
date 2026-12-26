@@ -4,6 +4,7 @@ import android.util.Log
 import android.view.View
 import android.view.inputmethod.EditorInfo
 import android.widget.LinearLayout
+import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
 import androidx.recyclerview.widget.LinearLayoutManager
 import com.google.android.material.chip.Chip
@@ -12,34 +13,33 @@ import app.libraryproxyreader.AppNavigator
 import app.libraryproxyreader.R
 import app.libraryproxyreader.UiMode
 import app.libraryproxyreader.auth.AuthController
-import app.libraryproxyreader.data.ReaderDatabase
 import app.libraryproxyreader.data.ReaderPreferences
 import app.libraryproxyreader.databinding.ActivityMainBinding
+import app.libraryproxyreader.reader.BookPreview
 import app.libraryproxyreader.reader.EnginePayloads
 import app.libraryproxyreader.reader.ReaderSessionController
-import app.libraryproxyreader.reader.SearchFormat
 import app.libraryproxyreader.reader.SearchHelper
 import app.libraryproxyreader.reader.SearchRequest
+import app.libraryproxyreader.reader.SearchResultItem
 import app.libraryproxyreader.reader.SearchSort
 import app.libraryproxyreader.util.UrlUtils
 import app.libraryproxyreader.web.HiddenEngine
 import app.libraryproxyreader.web.ReaderScriptInjector
 
 /**
- * Native search screen: query box, format chips, sort, paging, and quick topics. Searches run
+ * Native search screen: query box, sort, paging, and quick topics. Searches run
  * through the hidden engine (which holds the library session) against the O'Reilly search API.
  */
 class SearchController(
     private val activity: AppCompatActivity,
     private val binding: ActivityMainBinding,
     private val prefs: ReaderPreferences,
-    private val db: ReaderDatabase,
     private val engine: HiddenEngine,
     private val auth: AuthController,
-    private val navigator: AppNavigator
+    private val navigator: AppNavigator,
+    private val onSearchFailed: () -> Unit = {}
 ) {
     private var query = ""
-    private var format = SearchFormat.ALL
     private var sort = SearchSort.RELEVANCE
     private var page = 0
     private var hasMore = false
@@ -51,8 +51,20 @@ class SearchController(
      */
     var pendingRequest: SearchRequest? = null
 
+    /** The search whose reply is awaited; replies to any other are out of date. */
+    private var activeSearch: SearchRequest? = null
+
+    private val searchTimeout = Runnable {
+        val request = activeSearch ?: return@Runnable
+        stopLoading()
+        // A search queued behind a sign-in still runs once it succeeds.
+        if (auth.isLoginInProgress) return@Runnable
+        pendingRequest = null
+        showFailure(request)
+    }
+
     fun setup() {
-        adapter = SearchResultAdapter { item -> onResultClicked(item.url, item.title) }
+        adapter = SearchResultAdapter(onClick = ::onResultClicked)
         binding.recyclerSearchResults.layoutManager = LinearLayoutManager(activity)
         binding.recyclerSearchResults.adapter = adapter
 
@@ -71,35 +83,18 @@ class SearchController(
             query = ""
             page = 0
             hasMore = false
+            cancel()
             adapter.replaceAll(emptyList())
             showBrowsePrompt()
             binding.btnSearchClear.visibility = View.GONE
             activity.showKeyboardFor(binding.editSearchQuery)
         }
 
-        binding.chipGroupSearchFormat.setOnCheckedStateChangeListener { _, checkedIds ->
-            val checkedId = checkedIds.firstOrNull() ?: return@setOnCheckedStateChangeListener
-            val nextFormat = when (checkedId) {
-                binding.chipFormatBook.id -> SearchFormat.BOOK
-                binding.chipFormatVideo.id -> SearchFormat.VIDEO
-                binding.chipFormatCourse.id -> SearchFormat.COURSE
-                binding.chipFormatAudio.id -> SearchFormat.AUDIOBOOK
-                binding.chipFormatPlaylist.id -> SearchFormat.PLAYLIST
-                else -> SearchFormat.ALL
-            }
-            if (nextFormat != format) {
-                format = nextFormat
-                rerunFromFirstPage()
-            }
-        }
-
         binding.btnSearchSort.setOnClickListener { showSortDialog() }
 
         binding.btnSearchLoadMore.setOnClickListener {
             if (query.isBlank() || !hasMore) return@setOnClickListener
-            binding.btnSearchLoadMore.isEnabled = false
-            binding.btnSearchLoadMore.text = "Loading…"
-            execute(SearchRequest(query = query, format = format, sort = sort, page = page + 1))
+            execute(SearchRequest(query = query, sort = sort, page = page + 1))
         }
 
         setupQuickTopics()
@@ -117,6 +112,10 @@ class SearchController(
         } else {
             binding.editSearchQuery.setText(query)
             binding.editSearchQuery.setSelection(query.length)
+            // A search given up on leaving left nothing to show, so run it again.
+            val abandoned = adapter.itemCount == 0 && activeSearch == null &&
+                binding.emptySearchResults.visibility != View.VISIBLE
+            if (abandoned) rerunFromFirstPage()
         }
     }
 
@@ -126,7 +125,12 @@ class SearchController(
         val trimmed = rawQuery.trim()
         if (trimmed.isBlank()) return
         if (UrlUtils.isHttpUrl(trimmed)) {
-            navigator.openUrl(trimmed)
+            // Only book links: any other site could show video or audio inside the app.
+            if (UrlUtils.isOreillyHost(UrlUtils.hostOf(trimmed)) && ReaderSessionController.isBookEntryUrl(trimmed)) {
+                navigator.openUrl(trimmed)
+            } else {
+                Toast.makeText(activity, R.string.books_only, Toast.LENGTH_SHORT).show()
+            }
             return
         }
 
@@ -137,18 +141,30 @@ class SearchController(
         binding.editSearchQuery.setSelection(trimmed.length)
         binding.btnSearchClear.visibility = View.VISIBLE
         updateSortLabel()
-        execute(SearchRequest(query = trimmed, format = format, sort = sort, page = 0))
+        execute(SearchRequest(query = trimmed, sort = sort, page = 0))
     }
 
     /** Runs [request] now that the engine is on a signed-in O'Reilly page. */
     fun runOnEngine(request: SearchRequest) {
         navigator.setUiMode(UiMode.SEARCH)
+        // A sign-in may have outlasted the first spinner and its timeout.
+        if (request.page == 0) binding.emptySearchResults.visibility = View.GONE
+        startLoading(request)
         engine.evaluate(ReaderScriptInjector.buildFetchSearchScript(request))
     }
 
     fun onResults(rawJson: String) {
         runCatching {
-            val result = EnginePayloads.parseSearchResults(rawJson, format, sort)
+            val result = EnginePayloads.parseSearchResults(rawJson, sort)
+            val request = activeSearch ?: return
+            if (result.query != request.query || result.sort != request.sort || result.page != request.page) return
+            stopLoading()
+            if (!result.ok && request.page > 0) {
+                // Keep the results and paging as they were, so the page can be asked for again.
+                showFailure(request)
+                onSearchFailed()
+                return
+            }
             if (result.query == query) {
                 page = result.page
                 hasMore = result.hasMore
@@ -166,33 +182,32 @@ class SearchController(
                 query = result.query,
                 loadedCount = loadedCount,
                 totalCount = maxOf(result.total, loadedCount),
-                format = result.format,
                 sort = result.sort
             )
             binding.scrollQuickTopics.visibility = if (loadedCount == 0 && result.ok) View.VISIBLE else View.GONE
             binding.btnSearchLoadMore.visibility = if (result.ok && result.hasMore) View.VISIBLE else View.GONE
-            binding.btnSearchLoadMore.isEnabled = true
-            binding.btnSearchLoadMore.text = "Load more results"
             binding.emptySearchResults.visibility = if (loadedCount == 0) View.VISIBLE else View.GONE
             binding.emptySearchResults.text = when {
-                !result.ok -> "Sign in via Library Login first, then search again."
-                loadedCount == 0 -> "No results found for \"${result.query}\"."
+                !result.ok -> SEARCH_FAILED
+                loadedCount == 0 -> "No books found for \"${result.query}\"."
                 else -> ""
             }
+            if (!result.ok) onSearchFailed()
         }.onFailure { Log.w(HiddenEngine.TAG, "Failed to handle search results", it) }
     }
 
     private fun execute(request: SearchRequest) {
         if (!auth.requireAuthenticated()) return
+        pendingRequest = null
         navigator.setUiMode(UiMode.SEARCH)
         if (request.page == 0) {
-            binding.txtSearchHeader.text = "Searching \"${request.query}\"…"
+            binding.txtSearchHeader.text = "Books for \"${request.query}\""
             adapter.replaceAll(emptyList())
             binding.scrollQuickTopics.visibility = View.GONE
             binding.btnSearchLoadMore.visibility = View.GONE
-            binding.emptySearchResults.visibility = View.VISIBLE
-            binding.emptySearchResults.text = "Searching O'Reilly catalog…"
+            binding.emptySearchResults.visibility = View.GONE
         }
+        startLoading(request)
 
         val savedOrigin = prefs.lastOreillyOrigin
         when {
@@ -208,27 +223,83 @@ class SearchController(
                 navigator.openUrl(prefs.libraryPortalUrl)
             }
             else -> {
+                stopLoading()
+                binding.emptySearchResults.visibility = View.VISIBLE
                 binding.emptySearchResults.text = "Configure your library portal in Settings first."
             }
         }
     }
 
-    private fun rerunFromFirstPage() {
-        if (query.isNotBlank()) {
-            execute(SearchRequest(query = query, format = format, sort = sort, page = 0))
+    private fun startLoading(request: SearchRequest) {
+        stopLoading()
+        activeSearch = request
+        if (request.page == 0) {
+            binding.searchSpinner.visibility = View.VISIBLE
+        } else {
+            binding.btnSearchLoadMore.visibility = View.GONE
+            binding.loadMoreSpinner.visibility = View.VISIBLE
+        }
+        binding.root.postDelayed(searchTimeout, SEARCH_TIMEOUT_MS)
+    }
+
+    private fun stopLoading() {
+        activeSearch = null
+        binding.root.removeCallbacks(searchTimeout)
+        if (binding.loadMoreSpinner.visibility == View.VISIBLE) {
+            binding.btnSearchLoadMore.visibility = View.VISIBLE
+        }
+        binding.searchSpinner.visibility = View.GONE
+        binding.loadMoreSpinner.visibility = View.GONE
+    }
+
+    /** Gives up on the current search, so that it can't bring this screen back later. */
+    fun cancel() {
+        pendingRequest = null
+        stopLoading()
+    }
+
+    /** A sign-in is taking over the engine: run the current search again once it succeeds. */
+    fun requeue() {
+        val request = activeSearch ?: return
+        pendingRequest = request
+        stopLoading()
+    }
+
+    /** The search landed on a sign-in page instead of O'Reilly. */
+    fun onSignInRequired() {
+        cancel()
+        if (adapter.itemCount == 0) {
+            binding.emptySearchResults.visibility = View.VISIBLE
+            binding.emptySearchResults.text = "Sign in, then search again."
         }
     }
 
-    private fun onResultClicked(url: String, title: String) {
-        if (title.isNotBlank() && ReaderSessionController.isBookEntryUrl(url)) {
-            val targetUrl = if (prefs.lastOreillyOrigin.isNotBlank()) {
-                ReaderSessionController.rewriteToActiveOrigin(url, prefs.lastOreillyOrigin)
-            } else {
-                url
-            }
-            db.recordHistory(targetUrl, title, db.getRestorePercent(targetUrl), catalogTitle = title)
+    private fun showFailure(request: SearchRequest) {
+        if (request.page == 0) {
+            binding.emptySearchResults.visibility = View.VISIBLE
+            binding.emptySearchResults.text = SEARCH_FAILED
+        } else if (binding.searchResultsContainer.visibility == View.VISIBLE) {
+            Toast.makeText(activity, SEARCH_FAILED, Toast.LENGTH_SHORT).show()
         }
-        navigator.openUrl(url)
+    }
+
+    private fun rerunFromFirstPage() {
+        if (query.isNotBlank()) {
+            execute(SearchRequest(query = query, sort = sort, page = 0))
+        }
+    }
+
+    private fun onResultClicked(item: SearchResultItem) {
+        navigator.openBook(
+            item.url,
+            BookPreview(
+                title = item.title,
+                authors = item.authors,
+                publisher = item.publisher,
+                description = item.description,
+                coverUrl = item.coverUrl
+            )
+        )
     }
 
     private fun showSortDialog() {
@@ -253,11 +324,11 @@ class SearchController(
 
     /** Empty state shown before any query: header, quick topics, and a hint. */
     private fun showBrowsePrompt() {
-        binding.txtSearchHeader.text = "Browse topics or enter a search"
+        binding.txtSearchHeader.text = "Browse book topics or enter a search"
         binding.btnSearchLoadMore.visibility = View.GONE
         binding.scrollQuickTopics.visibility = View.VISIBLE
         binding.emptySearchResults.visibility = View.VISIBLE
-        binding.emptySearchResults.text = "Search O'Reilly books, videos, courses, and topics."
+        binding.emptySearchResults.text = "Search O'Reilly books."
     }
 
     private fun setupQuickTopics() {
@@ -282,6 +353,8 @@ class SearchController(
     }
 
     companion object {
+        private const val SEARCH_TIMEOUT_MS = 30_000L
+        private const val SEARCH_FAILED = "Search failed. Check your connection and library sign-in, then try again."
         private val QUICK_TOPICS = listOf(
             "Python", "AI & Machine Learning", "System Design",
             "Kubernetes", "JavaScript", "Security", "Data Engineering", "Rust"
