@@ -38,18 +38,7 @@ adb install -r app/build/outputs/apk/debug/app-debug.apk
 1. Enter your public library's O'Reilly portal URL (e.g., `https://ezproxy.yourlibrary.org/login?url=https://learning.oreilly.com`).
 2. To enable seamless auto-login: open **More → Settings → Auto-Login**, save your library card / username & PIN / password (stored encrypted via Android Keystore), and toggle **Enable seamless auto-login** on. If your library uses non-standard form fields, you can also set custom CSS selectors there.
 
-## Project Layout
 
-- `app/src/main/java/app/libraryproxyreader/MainActivity.kt` — lifecycle, controller wiring, UI-mode switching (`setUiMode`), central URL router (`openUrl`), toolbar/bottom-nav/overflow actions.
-- `app/src/main/java/app/libraryproxyreader/EngineEventRouter.kt` — hidden WebView clients + JS bridge; routes page/bridge events to the controllers.
-- `app/src/main/java/app/libraryproxyreader/auth/AuthController.kt` — library sign-in gate, prompts, portal setup, auto-login loop protection, session capability check.
-- `app/src/main/java/app/libraryproxyreader/ui/` — `ReaderController` (native reader, continuous scroll, prefetch, TOC, progress), `ReaderChromeController` (insets, fullscreen, auto-hiding bars), `SearchController`, `LibraryHomeController`, `ReaderSettingsSheet`, `TocSheet`.
-- `app/src/main/java/app/libraryproxyreader/web/HiddenEngine.kt` — engine WebView config, hidden-load bookkeeping, full-page chapter navigation; `EnginePage` (page classification), `EngineRequestFilter` (tracker/asset blocking).
-- `app/src/main/java/app/libraryproxyreader/util/` — `UrlUtils`, `DeepLinks`.
-- `app/src/main/java/app/libraryproxyreader/web/ReaderScriptInjector.kt` — Injected CSS/JS for themes, typography, clutter hiding, scroll tracking/restore, TOC/search triggers, and session-expiry detection.
-- `app/src/main/java/app/libraryproxyreader/web/ReaderBridge.kt` — `@JavascriptInterface` bridge for scroll progress and session alerts.
-- `app/src/main/java/app/libraryproxyreader/data/` — `ReaderPreferences.kt`, `ReaderDatabase.kt` (SQLite), and `ReaderModels.kt`.
-- `app/src/main/java/app/libraryproxyreader/` — `BookmarksActivity.kt`, `HistoryActivity.kt`, `SettingsActivity.kt`.
 
 ## License
 
